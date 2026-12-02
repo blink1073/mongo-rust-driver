@@ -153,7 +153,7 @@ unsafe fn parse_foad_options(
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::coll::options::FindOneAndDeleteOptions> {
     let mut options = crate::coll::options::FindOneAndDeleteOptions::default();
-    options.write_concern = ctx.write_concern();
+    options.write_concern = ctx.write_concern()?;
 
     if opts.is_null() {
         return Ok(options);
@@ -179,7 +179,7 @@ unsafe fn parse_foar_options(
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::coll::options::FindOneAndReplaceOptions> {
     let mut options = crate::coll::options::FindOneAndReplaceOptions::default();
-    options.write_concern = ctx.write_concern();
+    options.write_concern = ctx.write_concern()?;
 
     if opts.is_null() {
         return Ok(options);
@@ -208,7 +208,7 @@ unsafe fn parse_foau_options(
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::coll::options::FindOneAndUpdateOptions> {
     let mut options = crate::coll::options::FindOneAndUpdateOptions::default();
-    options.write_concern = ctx.write_concern();
+    options.write_concern = ctx.write_concern()?;
 
     if opts.is_null() {
         return Ok(options);
@@ -251,7 +251,7 @@ unsafe fn parse_foau_options(
 /// - `db_name`, `coll_name` must be valid null-terminated C strings
 /// - `filter` must be a valid BSON document pointer
 /// - `opts` and `ctx` may be null
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_find_one_and_delete(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -311,7 +311,7 @@ pub unsafe extern "C" fn mongo_find_one_and_delete(
 /// # Safety
 ///
 /// Same safety requirements as `mongo_find_one_and_delete`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_find_one_and_update(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -373,7 +373,7 @@ pub unsafe extern "C" fn mongo_find_one_and_update(
 /// # Safety
 ///
 /// Same safety requirements as `mongo_find_one_and_delete`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_find_one_and_replace(
     client: *mut MongoClient,
     ctx: *const OperationContext,

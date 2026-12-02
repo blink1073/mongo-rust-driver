@@ -10,12 +10,25 @@ mod bench;
 mod data;
 mod fs;
 mod models;
+#[cfg(any(feature = "otel-sdk-ratio", feature = "otel-sdk-always"))]
+mod otel;
+#[cfg(all(
+    feature = "otel-api-only",
+    not(any(feature = "otel-sdk-ratio", feature = "otel-sdk-always")),
+))]
+mod otel_stub;
 mod score;
+
+#[cfg(all(
+    feature = "otel-api-only",
+    not(any(feature = "otel-sdk-ratio", feature = "otel-sdk-always")),
+))]
+use otel_stub as otel;
 
 use std::{collections::HashSet, convert::TryFrom, path::PathBuf};
 
 use anyhow::Result;
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use futures::{Future, FutureExt};
 use mongodb::options::ClientOptions;
 
@@ -78,7 +91,7 @@ const SMALL_DOC_INSERT_BULK_WRITE_BENCH: &str = "Small doc insert-only bulkWrite
 const LARGE_DOC_INSERT_BULK_WRITE_BENCH: &str = "Large doc insert-only bulkWrite";
 const MIXED_BULK_WRITE_BENCH: &str = "Mixed bulkWrite";
 
-#[derive(Copy, Clone, num_enum::TryFromPrimitive, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Copy, Clone, num_enum::TryFromPrimitive, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 enum BenchmarkId {
     RunCommand = 1,
@@ -595,14 +608,14 @@ fn parse_ids(matches: ArgMatches) -> HashSet<BenchmarkId> {
         None => HashSet::new(),
     };
 
-    if matches.contains_id("single") {
+    if matches.get_flag("single") {
         ids.insert(BenchmarkId::RunCommand);
         ids.insert(BenchmarkId::RunCommandColdStart);
         ids.insert(BenchmarkId::FindOneById);
         ids.insert(BenchmarkId::SmallDocInsertOne);
         ids.insert(BenchmarkId::LargeDocInsertOne);
     }
-    if matches.contains_id("multi") {
+    if matches.get_flag("multi") {
         ids.insert(BenchmarkId::FindManyRawBson);
         ids.insert(BenchmarkId::SmallDocInsertMany);
         ids.insert(BenchmarkId::LargeDocInsertMany);
@@ -612,14 +625,14 @@ fn parse_ids(matches: ArgMatches) -> HashSet<BenchmarkId> {
         ids.insert(BenchmarkId::LargeDocInsertBulkWrite);
         ids.insert(BenchmarkId::MixedBulkWrite);
     }
-    if matches.contains_id("parallel") {
+    if matches.get_flag("parallel") {
         ids.insert(BenchmarkId::LdJsonMultiFileImport);
         ids.insert(BenchmarkId::LdJsonMultiFileExport);
         ids.insert(BenchmarkId::GridFsMultiDownload);
         // TODO RUST-2010 Re-enable this benchmark
         //ids.insert(BenchmarkId::GridFsMultiUpload);
     }
-    if matches.contains_id("bson") {
+    if matches.get_flag("bson") {
         ids.insert(BenchmarkId::BsonFlatDocumentDecode);
         ids.insert(BenchmarkId::BsonFlatDocumentEncode);
         ids.insert(BenchmarkId::BsonDeepDocumentDecode);
@@ -627,7 +640,7 @@ fn parse_ids(matches: ArgMatches) -> HashSet<BenchmarkId> {
         ids.insert(BenchmarkId::BsonFullDocumentDecode);
         ids.insert(BenchmarkId::BsonFullDocumentEncode);
     }
-    if matches.contains_id("driver") {
+    if matches.get_flag("driver") {
         ids.insert(BenchmarkId::RunCommand);
         ids.insert(BenchmarkId::RunCommandColdStart);
         ids.insert(BenchmarkId::FindOneById);
@@ -663,8 +676,83 @@ fn parse_ids(matches: ArgMatches) -> HashSet<BenchmarkId> {
     ids
 }
 
+#[cfg(feature = "tracing")]
+mod trace_buffer {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone)]
+    pub(super) struct TracingBuffer(Arc<Mutex<TracingBufferInner>>);
+
+    #[derive(Debug)]
+    struct TracingBufferInner {
+        span_count: u64,
+        event_count: u64,
+    }
+
+    impl TracingBuffer {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(TracingBufferInner {
+                span_count: 0,
+                event_count: 0,
+            })))
+        }
+
+        pub(super) fn register() -> Self {
+            let out = Self::new();
+            tracing::subscriber::set_global_default(out.clone()).unwrap();
+            out
+        }
+
+        pub(super) fn span_count(&self) -> u64 {
+            self.0.lock().unwrap().span_count
+        }
+
+        pub(super) fn event_count(&self) -> u64 {
+            self.0.lock().unwrap().event_count
+        }
+    }
+
+    impl tracing::Subscriber for TracingBuffer {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target().starts_with("mongodb")
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let mut inner = self.0.lock().unwrap();
+            inner.span_count += 1;
+            tracing::span::Id::from_u64(inner.span_count)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {
+            self.0.lock().unwrap().event_count += 1;
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+}
+
+fn main() {
+    #[cfg(any(
+        feature = "otel-api-only",
+        feature = "otel-sdk-ratio",
+        feature = "otel-sdk-always"
+    ))]
+    let _otel = otel::init();
+
+    run()
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
+    #[cfg(feature = "tracing")]
+    let buffer = trace_buffer::TracingBuffer::register();
+
     // ensure MAX_ID is kept up to date.
     assert!(
         BenchmarkId::try_from(MAX_ID + 1).is_err(),
@@ -686,36 +774,42 @@ async fn main() {
             Arg::new("single")
                 .short('s')
                 .long("single")
+                .action(ArgAction::SetTrue)
                 .help("Run single document benchmarks"),
         )
         .arg(
             Arg::new("multi")
                 .short('m')
                 .long("multi")
+                .action(ArgAction::SetTrue)
                 .help("Run multi document benchmarks"),
         )
         .arg(
             Arg::new("parallel")
                 .short('p')
                 .long("parallel")
+                .action(ArgAction::SetTrue)
                 .help("Run parallel document benchmarks"),
         )
         .arg(
             Arg::new("bson")
                 .short('b')
                 .long("bson")
+                .action(ArgAction::SetTrue)
                 .help("Run BSON-only benchmarks"),
         )
         .arg(
             Arg::new("driver")
                 .short('d')
                 .long("driver")
+                .action(ArgAction::SetTrue)
                 .help("Run driver-only benchmarks"),
         )
         .arg(
             Arg::new("verbose")
                 .short('v')
                 .long("verbose")
+                .action(ArgAction::SetTrue)
                 .help("Print test information verbosely"),
         )
         .arg(
@@ -776,6 +870,13 @@ async fn main() {
     for score in composite_scores.iter() {
         println!("{}", score);
     }
+
+    #[cfg(feature = "tracing")]
+    println!(
+        "Tracing: spans={} events={}",
+        buffer.span_count(),
+        buffer.event_count(),
+    );
 
     if let Some(output_file) = output_file {
         // attach the individual benchmark results

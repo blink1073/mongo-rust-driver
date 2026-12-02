@@ -10,8 +10,8 @@ FEATURE_FLAGS+=("${STANDARD_FEATURES[@]}")
 
 add_conditional_features
 
-if [[ "$LIBMONGOCRYPT_OS" != "" ]]; then
-    FEATURE_FLAGS+=("in-use-encryption" "azure-kms" "text-indexes-unstable" "aws-auth")
+if [[ "$LIBMONGOCRYPT" != "" ]]; then
+    FEATURE_FLAGS+=("in-use-encryption" "azure-kms" "aws-auth")
     .evergreen/install-dependencies.sh libmongocrypt
 fi
 

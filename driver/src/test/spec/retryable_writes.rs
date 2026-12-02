@@ -1,15 +1,24 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use crate::{bson::Bson, options::SelectionCriteria};
 use tokio::sync::Mutex;
 
 use crate::{
-    bson::{doc, Document},
-    error::{Result, RETRYABLE_WRITE_ERROR},
+    bson::{doc, Bson, Document},
+    error::{
+        Result,
+        NO_WRITES_PERFORMED,
+        RETRYABLE_ERROR,
+        RETRYABLE_WRITE_ERROR,
+        SYSTEM_OVERLOADED_ERROR,
+    },
     event::{
         cmap::{CmapEvent, ConnectionCheckoutFailedReason},
         command::CommandEvent,
     },
+    options::{SelectionCriteria, ServerMonitoringMode},
     runtime::{self, spawn, AcknowledgedMessage, AsyncJoinHandle},
     test::{
         get_client_options,
@@ -38,49 +47,40 @@ async fn run_unified() {
         .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn label_not_added_first_read_error() {
     label_not_added(false).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn label_not_added_second_read_error() {
     label_not_added(true).await;
 }
 
-#[function_name::named]
 async fn label_not_added(retry_reads: bool) {
     let mut options = get_client_options().await.clone();
     options.retry_reads = Some(retry_reads);
+    options.heartbeat_freq = Some(Duration::from_millis(500));
     let client = Client::for_test()
         .options(options)
         .use_single_mongos()
         .await;
 
     let coll = client
-        .init_db_and_coll(&format!("{}{}", function_name!(), retry_reads), "coll")
+        .init_db_and_coll(&format!("{}{}", "label_not_added", retry_reads), "coll")
         .await;
 
-    let failpoint = doc! {
-        "configureFailPoint": "failCommand",
-        "mode": { "times": if retry_reads { 2 } else { 1 } },
-        "data": {
-            "failCommands": ["find"],
-            "errorCode": 11600
-        }
-    };
-    client
-        .database("admin")
-        .run_command(failpoint)
-        .await
-        .unwrap();
+    let times = if retry_reads { 2 } else { 1 };
+    let fail_point =
+        FailPoint::fail_command(&["find"], FailPointMode::Times(times)).error_code(11600);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
 
     let err = coll.find(doc! {}).await.unwrap_err();
 
     assert!(!err.contains_label("RetryableWriteError"));
 }
 
-/// Prose test from retryable writes spec verifying that PoolClearedErrors are retried.
+/// retryable writes prose test #2
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_write_pool_cleared() {
     if topology_is_standalone().await {
@@ -96,15 +96,15 @@ async fn retry_write_pool_cleared() {
 
     let mut client_options = get_client_options().await.clone();
     client_options.retry_writes = Some(true);
+    client_options.heartbeat_freq = Some(Duration::from_millis(500));
     client_options.max_pool_size = Some(1);
     client_options.cmap_event_handler = Some(buffer.handler());
     client_options.command_event_handler = Some(buffer.handler());
-    // on sharded clusters, ensure only a single mongos is used
-    if client_options.repl_set_name.is_none() {
-        client_options.hosts.drain(1..);
-    }
 
-    let client = Client::for_test().options(client_options.clone()).await;
+    let client = Client::for_test()
+        .options(client_options)
+        .use_single_mongos()
+        .await;
 
     let collection = client
         .database("retry_write_pool_cleared")
@@ -166,8 +166,7 @@ async fn retry_write_pool_cleared() {
     assert_eq!(buffer.get_command_started_events(&["insert"]).len(), 3);
 }
 
-/// Prose test from retryable writes spec verifying that the original error is returned after
-/// encountering a WriteConcernError with a RetryableWriteError label.
+/// retryable writes prose test #3
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_write_retryable_write_error() {
     if !topology_is_replica_set().await || server_version_lt(6, 0).await {
@@ -227,6 +226,7 @@ async fn retry_write_retryable_write_error() {
         });
     }
     client_options.test_options_mut().async_event_listener = Some(event_tx);
+    client_options.heartbeat_freq = Some(Duration::from_millis(500));
     let client = Client::for_test().options(client_options).await;
     *listener_client.lock().await = Some(client.clone());
 
@@ -248,7 +248,7 @@ async fn retry_write_retryable_write_error() {
     let _ = fp_rx.recv().await;
 }
 
-// Test that in a sharded cluster writes are retried on a different mongos if one available
+/// retryable writes prose test #4
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_write_different_mongos() {
     let mut client_options = get_client_options().await.clone();
@@ -328,7 +328,7 @@ async fn retry_write_different_mongos() {
     drop(guards); // enforce lifetime
 }
 
-// Retryable Reads Are Retried on the Same mongos if No Others are Available
+/// retryable writes prose test #5
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_write_same_mongos() {
     if !topology_is_sharded().await {
@@ -384,4 +384,250 @@ async fn retry_write_same_mongos() {
     );
 
     drop(fp_guard); // enforce lifetime
+}
+
+/// retryable writes prose test #6, case #1
+#[tokio::test(flavor = "multi_thread")]
+async fn error_propagation_no_errors_with_no_writes_performed() {
+    if !topology_is_replica_set().await || server_version_lt(6, 0).await {
+        log_uncaptured(
+            "skipping error_propagation_after_multiple_errors: requires 6.0+ replica set",
+        );
+        return;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AcknowledgedMessage<CommandEvent>>(1);
+    let fp_client = Client::for_test().await;
+    let guard = Arc::new(Mutex::new(None));
+    let guard_clone = guard.clone();
+    spawn(async move {
+        while let Some(message) = rx.recv().await {
+            let (event, ack) = message.into_parts();
+            match event {
+                CommandEvent::Failed(failed)
+                    if event.command_name() == "insert" && failed.failure.code() == Some(91) =>
+                {
+                    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::AlwaysOn)
+                        .error_labels(vec![RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR])
+                        .error_code(10107);
+                    let mut guard = guard_clone.lock().await;
+                    *guard = Some(fp_client.enable_fail_point(fail_point).await.unwrap());
+                    ack.acknowledge(());
+                    break;
+                }
+                _ => {
+                    ack.acknowledge(());
+                }
+            }
+        }
+    });
+
+    let mut options = get_client_options().await.clone();
+    options.test_options_mut().async_event_listener = Some(tx);
+    options.server_monitoring_mode = Some(ServerMonitoringMode::Poll);
+    let client = Client::for_test().options(options).await;
+
+    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::Times(1))
+        .error_labels(vec![RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR])
+        .error_code(91);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let error = client
+        .database("db")
+        .collection("error_propagation_after_multiple_errors")
+        .insert_one(doc! { "x": 1 })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(10107));
+}
+
+/// retryable writes prose test #6, case #2
+#[tokio::test(flavor = "multi_thread")]
+async fn error_propagation_all_errors_with_no_writes_performed() {
+    if !topology_is_replica_set().await || server_version_lt(6, 0).await {
+        log_uncaptured(
+            "skipping error_propagation_after_multiple_errors: requires 6.0+ replica set",
+        );
+        return;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AcknowledgedMessage<CommandEvent>>(1);
+    let fp_client = Client::for_test().await;
+    let guard = Arc::new(Mutex::new(None));
+    let guard_clone = guard.clone();
+    spawn(async move {
+        while let Some(message) = rx.recv().await {
+            let (event, ack) = message.into_parts();
+            match event {
+                CommandEvent::Failed(failed)
+                    if event.command_name() == "insert" && failed.failure.code() == Some(91) =>
+                {
+                    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::AlwaysOn)
+                        .error_labels(vec![
+                            RETRYABLE_ERROR,
+                            SYSTEM_OVERLOADED_ERROR,
+                            NO_WRITES_PERFORMED,
+                        ])
+                        .error_code(10107);
+                    let mut guard = guard_clone.lock().await;
+                    *guard = Some(fp_client.enable_fail_point(fail_point).await.unwrap());
+                    ack.acknowledge(());
+                    break;
+                }
+                _ => {
+                    ack.acknowledge(());
+                }
+            }
+        }
+    });
+
+    let mut options = get_client_options().await.clone();
+    options.test_options_mut().async_event_listener = Some(tx);
+    options.server_monitoring_mode = Some(ServerMonitoringMode::Poll);
+    let client = Client::for_test().options(options).await;
+
+    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::Times(1))
+        .error_labels(vec![
+            RETRYABLE_ERROR,
+            SYSTEM_OVERLOADED_ERROR,
+            NO_WRITES_PERFORMED,
+        ])
+        .error_code(91);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let error = client
+        .database("db")
+        .collection("error_propagation_after_multiple_errors")
+        .insert_one(doc! { "x": 1 })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(10107));
+}
+
+/// retryable writes prose test #6, case #3
+#[tokio::test(flavor = "multi_thread")]
+async fn error_propagation_some_errors_with_no_writes_performed() {
+    if !topology_is_replica_set().await || server_version_lt(6, 0).await {
+        log_uncaptured(
+            "skipping error_propagation_after_multiple_errors: requires 6.0+ replica set",
+        );
+        return;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AcknowledgedMessage<CommandEvent>>(1);
+    let fp_client = Client::for_test().await;
+    let guard = Arc::new(Mutex::new(None));
+    let guard_clone = guard.clone();
+    spawn(async move {
+        while let Some(message) = rx.recv().await {
+            let (event, ack) = message.into_parts();
+            match event {
+                CommandEvent::Failed(failed)
+                    if event.command_name() == "insert" && failed.failure.code() == Some(91) =>
+                {
+                    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::AlwaysOn)
+                        .error_labels(vec![
+                            RETRYABLE_ERROR,
+                            SYSTEM_OVERLOADED_ERROR,
+                            NO_WRITES_PERFORMED,
+                        ])
+                        .error_code(91);
+                    let mut guard = guard_clone.lock().await;
+                    *guard = Some(fp_client.enable_fail_point(fail_point).await.unwrap());
+                    ack.acknowledge(());
+                    break;
+                }
+                _ => {
+                    ack.acknowledge(());
+                }
+            }
+        }
+    });
+
+    let mut options = get_client_options().await.clone();
+    options.test_options_mut().async_event_listener = Some(tx);
+    options.server_monitoring_mode = Some(ServerMonitoringMode::Poll);
+    let client = Client::for_test().options(options).await;
+
+    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::Times(1))
+        .error_labels(vec![RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR])
+        .error_code(91);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let error = client
+        .database("db")
+        .collection("error_propagation_after_multiple_errors")
+        .insert_one(doc! { "x": 1 })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(91));
+    assert!(!error.contains_label(NO_WRITES_PERFORMED));
+}
+
+// retryable writes prose test #6, cases #4 and #5
+#[tokio::test(flavor = "multi_thread")]
+async fn mix_of_overload_and_non_overload_errors() {
+    if !topology_is_replica_set().await {
+        log_uncaptured(
+            "skipping max_retries_when_overload_error_encountered: requires replica set",
+        );
+        return;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AcknowledgedMessage<CommandEvent>>(1);
+    let fp_client = Client::for_test().await;
+    let guard = Arc::new(Mutex::new(None));
+    let guard_clone = guard.clone();
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            let (event, ack) = message.into_parts();
+            match event {
+                CommandEvent::Failed(failed)
+                    if event.command_name() == "insert" && failed.failure.code() == Some(91) =>
+                {
+                    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::AlwaysOn)
+                        .error_code(91)
+                        .error_labels(vec![RETRYABLE_ERROR, RETRYABLE_WRITE_ERROR]);
+                    let mut guard = guard_clone.lock().await;
+                    *guard = Some(fp_client.enable_fail_point(fail_point).await.unwrap());
+                    ack.acknowledge(());
+                    break;
+                }
+                _ => {
+                    ack.acknowledge(());
+                }
+            }
+        }
+    });
+
+    let backoff = Duration::from_secs(2);
+
+    let mut options = get_client_options().await.clone();
+    options.test_options_mut().async_event_listener = Some(tx);
+    options.test_options_mut().backoff = Some(backoff);
+    options.server_monitoring_mode = Some(ServerMonitoringMode::Poll);
+    let client = Client::for_test().options(options).monitor_events().await;
+
+    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::Times(1))
+        .error_code(91)
+        .error_labels(vec![RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR]);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let start = Instant::now();
+    let error = client
+        .database("db")
+        .collection("mix_of_overload_and_non_overload_errors")
+        .insert_one(doc! { "x": 1 })
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(error.is_server_error());
+
+    // case 4
+    let events = client.events.get_command_started_events(&["insert"]);
+    assert_eq!(events.len(), 3); // MAX_RETRIES + 1
+
+    // case 5
+    assert!(elapsed > backoff);
+    assert!(elapsed < backoff * 2);
 }

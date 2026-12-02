@@ -86,7 +86,7 @@ unsafe fn parse_update_options(
     use crate::ffi::utils::i8_to_option_bool;
 
     let mut options = UpdateOptions::default();
-    options.write_concern = ctx.write_concern();
+    options.write_concern = ctx.write_concern()?;
 
     if opts.is_null() {
         return Ok(options);
@@ -144,7 +144,7 @@ unsafe fn parse_replace_options(
     use crate::ffi::utils::i8_to_option_bool;
 
     let mut options = ReplaceOptions::default();
-    options.write_concern = ctx.write_concern();
+    options.write_concern = ctx.write_concern()?;
 
     if opts.is_null() {
         return Ok(options);
@@ -201,7 +201,7 @@ fn build_update_result(r: crate::results::UpdateResult) -> crate::error::Result<
 /// - Exactly one of `update` or `pipeline` must be non-null/non-empty
 /// - `opts` may be null (use defaults)
 /// - `ctx` may be null (no session/write concern)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_update_one(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -284,7 +284,7 @@ pub unsafe extern "C" fn mongo_update_one(
 /// # Safety
 ///
 /// Same safety requirements as `mongo_update_one`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_update_many(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -370,7 +370,7 @@ pub unsafe extern "C" fn mongo_update_many(
 /// - `replacement` must be a valid BSON document pointer
 /// - `opts` may be null (use defaults)
 /// - `ctx` may be null (no session/write concern)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_replace_one(
     client: *mut MongoClient,
     ctx: *const OperationContext,

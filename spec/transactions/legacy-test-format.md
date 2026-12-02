@@ -145,13 +145,13 @@ Each YAML file has the following keys:
 
 ## Use as Integration Tests
 
-Run a MongoDB replica set with a primary, a secondary, and an arbiter, **server version 4.0.0 or later**. (Including a
-secondary ensures that server selection in a transaction works properly. Including an arbiter helps ensure that no new
-bugs have been introduced related to arbiters.)
+Run a MongoDB replica set with a primary, a secondary, and an arbiter. (Including a secondary ensures that server
+selection in a transaction works properly. Including an arbiter helps ensure that no new bugs have been introduced
+related to arbiters.)
 
 A driver that implements support for sharded transactions MUST also run these tests against a MongoDB sharded cluster
-with multiple mongoses and **server version 4.2 or later**. Some tests require initializing the MongoClient with
-multiple mongos seeds to ensures that mongos transaction pinning and the recoveryToken works properly.
+with multiple mongoses. Some tests require initializing the MongoClient with multiple mongos seeds to ensures that
+mongos transaction pinning and the recoveryToken works properly.
 
 Load each YAML (or JSON) file using a Canonical Extended JSON parser.
 
@@ -182,7 +182,6 @@ Then for each element in `tests`:
 7. When testing against a sharded cluster run a `distinct` command on the newly created collection on all mongoses. For
     an explanation see,
     [Why do tests that run distinct sometimes fail with StaleDbVersion?](#why-do-tests-that-run-distinct-sometimes-fail-with-staledbversion)
-    
 
 8. If `failPoint` is specified, its value is a configureFailPoint command. Run the command on the admin database to
     enable the fail point.
@@ -244,7 +243,7 @@ Then for each element in `tests`:
 
 13. If the test includes a list of command-started events in `expectations`, compare them to the actual command-started
     events using the same logic as the
-    `legacy Command Monitoring Spec Tests runner <https://github.com/mongodb/specifications/blob/09ee1ebc481f1502e3246971a9419e484d736207/source/command-monitoring/tests/README.rst#expectations>`_, plus the
+    [legacy Command Monitoring Spec Tests runner](../../command-logging-and-monitoring/tests/README.md), plus the
     rules in the Command-Started Events instructions below.
 
 14. If `failPoint` is specified, disable the fail point to avoid spurious failures in subsequent tests. The fail point
@@ -462,6 +461,8 @@ resolved so that mongos retries this operation transparently. The `distinct` com
 sharded transaction that uses the `dbVersion` concept so it is the only command affected.
 
 ## Changelog
+
+- 2026-06-17: Remove pre-4.2 version references.
 
 - 2024-02-15: Migrated from reStructuredText to Markdown.
 

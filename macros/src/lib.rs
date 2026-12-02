@@ -3,6 +3,7 @@ extern crate proc_macro;
 mod action_impl;
 mod option;
 mod rustdoc;
+mod serde;
 
 use macro_magic::import_tokens_attr;
 use syn::{bracketed, parse::ParseStream, punctuated::Punctuated, Error, Ident, Token};
@@ -67,6 +68,22 @@ pub fn options_doc(
     item: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
     crate::rustdoc::options_doc(attr, item, __custom_tokens)
+}
+
+/// Derives a `serde::Deserialize` impl that only exists under `#[cfg(test)]`, for types the driver
+/// never deserializes itself but tests do.  Reads the same `#[serde(...)]` attributes as the serde
+/// derives; in non-test builds those attributes are accepted but generate nothing.
+#[proc_macro_derive(TestDeserialize, attributes(serde))]
+pub fn test_deserialize(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    crate::serde::derive_deserialize(input)
+}
+
+/// Derives a `serde::Serialize` impl that only exists under `#[cfg(test)]`, for types the driver
+/// never serializes itself but tests do.  Reads the same `#[serde(...)]` attributes as the serde
+/// derives; in non-test builds those attributes are accepted but generate nothing.
+#[proc_macro_derive(TestSerialize, attributes(serde))]
+pub fn test_serialize(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    crate::serde::derive_serialize(input)
 }
 
 /// Parse an identifier with a specific expected value.

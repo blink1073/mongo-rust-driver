@@ -7,7 +7,11 @@ mod tests;
 
 use std::{ffi::c_void, os::raw::c_char};
 
-use crate::{bson::RawDocumentBuf, ffi::utils::with_err_callback, options::RunCommandOptions};
+use crate::{
+    bson::RawDocumentBuf,
+    ffi::utils::{with_callback, with_err_callback},
+    options::RunCommandOptions,
+};
 
 use super::{
     client::MongoClient,
@@ -46,7 +50,7 @@ pub type RunCommandCallback =
 /// - 3 = SecondaryPreferred
 /// - 4 = Nearest
 /// - 255 = Not set (use default)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_run_command(
     client: *mut MongoClient,
     context: *mut OperationContext,
@@ -85,6 +89,7 @@ pub unsafe extern "C" fn mongo_run_command(
     let userdata_ptr = userdata as usize;
     let session_ref = context.session();
     let client_ref = &*client;
+    let dispatcher = client_ref.dispatcher;
     client_ref.runtime.spawn(async move {
         let mut action = db.run_raw_command(command_doc).with_options(options);
         if let Some(session) = session_ref {
@@ -93,10 +98,9 @@ pub unsafe extern "C" fn mongo_run_command(
         let result = action.await;
 
         let userdata = userdata_ptr as *mut c_void;
-        with_err_callback!(callback, userdata, || {
+        with_callback(callback, userdata, dispatcher, || {
             let result = result?;
-            callback(userdata, &OwnedBson::from_doc(&result), std::ptr::null());
-            Ok(())
+            Ok(OwnedBson::from_doc(&result))
         });
     });
 }

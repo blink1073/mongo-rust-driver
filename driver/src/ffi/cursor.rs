@@ -44,7 +44,7 @@ pub type GetMoreResultCallback = extern "C" fn(
 );
 
 /// Get more results from a cursor (async).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_cursor_get_more(
     client: *mut MongoClient,
     cursor: *mut FfiCursor,
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn mongo_cursor_get_more(
 }
 
 /// Free a cursor and close it on the server in the background.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_cursor_close(cursor: *mut FfiCursor) {
     if cursor.is_null() {
         return;

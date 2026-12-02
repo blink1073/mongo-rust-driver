@@ -1,8 +1,9 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, fmt::Debug, time::Duration};
 
 use crate::bson::Array;
 use mongocrypt::ctx::KmsProvider;
 use serde::Deserialize;
+use typed_builder::TypedBuilder;
 
 use crate::{
     bson::{Bson, Document},
@@ -11,6 +12,8 @@ use crate::{
     serde_util,
     Namespace,
 };
+
+use super::client_encryption::KmsConnectCallback;
 
 /// Options related to automatic encryption.
 ///
@@ -21,7 +24,7 @@ use crate::{
 /// https://specifications.readthedocs.io/en/latest/client-side-encryption/client-side-encryption/#libmongocrypt-auto-encryption-allow-list
 /// )). To bypass automatic encryption for all operations, set bypassAutoEncryption=true in
 /// AutoEncryptionOpts.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AutoEncryptionOptions {
     /// Used for data key queries.  Will default to an internal client if not set.
@@ -68,6 +71,10 @@ pub(crate) struct AutoEncryptionOptions {
         deserialize_with = "serde_util::deserialize_duration_option_from_u64_millis"
     )]
     pub(crate) key_cache_expiration: Option<Duration>,
+    #[serde(skip)]
+    pub(crate) kms_connect_callback: Option<KmsConnectCallback>,
+    #[serde(skip)]
+    pub(crate) credential_providers: Option<CredentialProviders>,
 }
 
 fn default_key_vault_namespace() -> Namespace {
@@ -91,11 +98,13 @@ impl AutoEncryptionOptions {
             #[cfg(test)]
             disable_crypt_shared: None,
             key_cache_expiration: None,
+            kms_connect_callback: None,
+            credential_providers: None,
         }
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Clone)]
 pub(crate) struct KmsProviders {
     #[serde(flatten)]
     credentials: HashMap<KmsProvider, Document>,
@@ -140,6 +149,32 @@ impl KmsProviders {
 
     pub(crate) fn credentials(&self) -> &HashMap<KmsProvider, Document> {
         &self.credentials
+    }
+
+    pub(crate) fn validate_credential_providers(
+        &self,
+        credential_providers: &Option<CredentialProviders>,
+    ) -> Result<()> {
+        let Some(credential_providers) = credential_providers else {
+            return Ok(());
+        };
+        #[cfg(feature = "aws-auth")]
+        if credential_providers.aws.is_some() {
+            self.validate_on_demand(&KmsProvider::aws())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "aws-auth")]
+    fn validate_on_demand(&self, provider: &KmsProvider) -> Result<()> {
+        if self.credentials.get(provider).is_none_or(|c| !c.is_empty()) {
+            return Err(Error::invalid_argument(format!(
+                "a custom {} credential provider requires the corresponding KMS provider to be \
+                 configured with an empty credentials document",
+                provider.as_string(),
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -211,3 +246,12 @@ pub(crate) const EO_MONGOCRYPTD_SPAWN_ARGS: ExtraOptionArray =
     ExtraOptionArray("mongocryptdSpawnArgs");
 pub(crate) const EO_CRYPT_SHARED_LIB_PATH: ExtraOptionStr = ExtraOptionStr("cryptSharedLibPath");
 pub(crate) const EO_CRYPT_SHARED_REQUIRED: ExtraOptionBool = ExtraOptionBool("cryptSharedRequired");
+
+/// Custom credential providers.
+#[derive(Debug, Clone, Default, TypedBuilder)]
+#[non_exhaustive]
+pub struct CredentialProviders {
+    /// Credential provider for MONGODB-AWS.
+    #[cfg(feature = "aws-auth")]
+    pub aws: Option<aws_credential_types::provider::SharedCredentialsProvider>,
+}

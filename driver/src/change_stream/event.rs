@@ -6,7 +6,7 @@ use std::convert::TryInto;
 use crate::{bson::Bson, bson_compat::RawError};
 use crate::{
     bson::{DateTime, Document, RawBson, RawDocumentBuf, Timestamp},
-    cursor::CursorSpecification,
+    cursor::common::CursorSpecification,
     options::ChangeStreamOptions,
 };
 
@@ -129,6 +129,7 @@ pub struct ChangeStreamEvent<T> {
 }
 
 /// Describes which fields have been updated or removed from a document.
+#[skip_serializing_none]
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]

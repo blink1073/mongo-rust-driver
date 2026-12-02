@@ -5,15 +5,15 @@ use crate::{
     bson_compat::{cstr, CStr},
     checked::Checked,
     cmap::{conn::PinnedConnectionHandle, Command, RawCommandResponse, StreamDescription},
-    cursor::{CursorInformation, CursorReply},
+    cursor::common::{CursorInformation, CursorReply},
     error::Result,
-    operation::OperationWithDefaults,
+    operation::{Base, BaseOperation, OperationImpl},
     options::SelectionCriteria,
     results::GetMoreResult,
     Namespace,
 };
 
-use super::ExecutionContext;
+use super::ResponseContext;
 
 #[derive(Debug)]
 pub(crate) struct GetMore<'conn> {
@@ -43,7 +43,7 @@ impl<'conn> GetMore<'conn> {
     }
 }
 
-impl OperationWithDefaults for GetMore<'_> {
+impl BaseOperation for GetMore<'_> {
     type O = GetMoreResult;
 
     const NAME: &'static CStr = cstr!("getMore");
@@ -81,7 +81,7 @@ impl OperationWithDefaults for GetMore<'_> {
     fn handle_response_cow<'a>(
         &'a self,
         response: std::borrow::Cow<'a, RawCommandResponse>,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         // Extract minimal fields directly from the raw reply to avoid walking the batch via serde.
         let root = response.raw_body();
@@ -104,6 +104,10 @@ impl OperationWithDefaults for GetMore<'_> {
         })
     }
 
+    fn is_backpressure_retryable(&self, options: &crate::options::ClientOptions) -> bool {
+        options.retry_reads != Some(false)
+    }
+
     fn selection_criteria(&self) -> super::Feature<&SelectionCriteria> {
         super::Feature::Set(&self.selection_criteria)
     }
@@ -118,6 +122,10 @@ impl OperationWithDefaults for GetMore<'_> {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for GetMore<'_> {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

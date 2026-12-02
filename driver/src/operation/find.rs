@@ -2,14 +2,14 @@ use crate::{
     bson::{rawdoc, Document, RawDocumentBuf},
     bson_compat::{cstr, CStr},
     cmap::{Command, RawCommandResponse, StreamDescription},
-    cursor::CursorSpecification,
+    cursor::common::CursorSpecification,
     error::{Error, Result},
-    operation::{OperationWithDefaults, Retryability, SERVER_4_4_0_WIRE_VERSION},
-    options::{CursorType, FindOptions, SelectionCriteria},
+    operation::{Base, BaseOperation, OperationImpl, Retryability},
+    options::{ClientOptions, CursorType, FindOptions, SelectionCriteria},
     Collection,
 };
 
-use super::{append_options_to_raw_document, ExecutionContext};
+use super::{append_options_to_raw_document, ResponseContext};
 
 #[derive(Debug)]
 pub(crate) struct Find {
@@ -32,7 +32,7 @@ impl Find {
     }
 }
 
-impl OperationWithDefaults for Find {
+impl BaseOperation for Find {
     type O = CursorSpecification;
     const NAME: &'static CStr = cstr!("find");
     const ZERO_COPY: bool = true;
@@ -91,23 +91,18 @@ impl OperationWithDefaults for Find {
     fn handle_response_cow<'a>(
         &'a self,
         response: std::borrow::Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
+        context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        let description = context.connection.stream_description()?;
-
-        // The comment should only be propagated to getMore calls on 4.4+.
-        let comment = if description.max_wire_version.unwrap_or(0) < SERVER_4_4_0_WIRE_VERSION {
-            None
-        } else {
-            self.options.as_ref().and_then(|opts| opts.comment.clone())
-        };
-
         CursorSpecification::new(
             response.into_owned(),
-            description.server_address.clone(),
+            context
+                .connection
+                .stream_description()?
+                .server_address
+                .clone(),
             self.options.as_ref().and_then(|opts| opts.batch_size),
             self.options.as_ref().and_then(|opts| opts.max_await_time),
-            comment,
+            self.options.as_ref().and_then(|opts| opts.comment.clone()),
         )
     }
 
@@ -125,8 +120,8 @@ impl OperationWithDefaults for Find {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
-        Retryability::Read
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        Retryability::read(options)
     }
 
     fn target(&self) -> super::OperationTarget {
@@ -135,6 +130,10 @@ impl OperationWithDefaults for Find {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for Find {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

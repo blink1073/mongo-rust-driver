@@ -15,11 +15,7 @@ use crate::{
     gridfs::GridFsBucket,
     runtime,
     sdam::TopologyDescription,
-    test::{
-        spec::unified_runner::{ExpectedEventType, ObserveEvent},
-        util::event_buffer::EventBuffer,
-        Event,
-    },
+    test::{spec::unified_runner::ObserveEvent, util::event_buffer::EventBuffer, Event},
     Client,
     ClientSession,
     Collection,
@@ -66,9 +62,9 @@ pub(crate) struct ClientEntity {
     /// This is None if a `close` operation has been executed for this entity.
     pub(crate) client: Option<Client>,
     pub(crate) topology_id: crate::bson::oid::ObjectId,
-    events: EventBuffer,
-    observe_events: Option<Vec<ObserveEvent>>,
-    ignore_command_names: Option<Vec<String>>,
+    pub(crate) events: EventBuffer,
+    pub(crate) observe_events: Option<Vec<ObserveEvent>>,
+    pub(crate) ignore_command_names: Option<Vec<String>>,
     observe_sensitive_commands: bool,
     #[cfg(feature = "opentelemetry")]
     pub(crate) tracing: Option<crate::otel::testing::ClientTracing>,
@@ -97,25 +93,25 @@ pub(crate) enum TestCursor {
 }
 
 impl TestCursor {
-    pub(crate) async fn make_kill_watcher(&mut self) -> oneshot::Receiver<()> {
-        match self {
+    pub(crate) async fn make_kill_watcher(&mut self) -> Result<oneshot::Receiver<()>> {
+        Ok(match self {
             Self::Normal(cursor) => {
                 let (tx, rx) = oneshot::channel();
-                cursor.lock().await.set_kill_watcher(tx);
+                cursor.lock().await.raw_mut()?.set_kill_watcher(tx);
                 rx
             }
             Self::Session { cursor, .. } => {
                 let (tx, rx) = oneshot::channel();
-                cursor.set_kill_watcher(tx);
+                cursor.raw_mut().set_kill_watcher(tx);
                 rx
             }
             Self::ChangeStream(stream) => {
                 let (tx, rx) = oneshot::channel();
-                stream.lock().await.set_kill_watcher(tx);
+                stream.lock().await.set_kill_watcher(tx)?;
                 rx
             }
             Self::Closed => panic!("cannot set a kill_watcher on a closed cursor"),
-        }
+        })
     }
 }
 
@@ -126,13 +122,14 @@ pub(crate) enum TestChangeStream {
 }
 
 impl TestChangeStream {
-    pub(crate) fn set_kill_watcher(&mut self, tx: oneshot::Sender<()>) {
+    pub(crate) fn set_kill_watcher(&mut self, tx: oneshot::Sender<()>) -> Result<()> {
         match self {
-            Self::Event(cse) => cse.set_kill_watcher(tx),
-            Self::Doc(csd) => csd.set_kill_watcher(tx),
+            Self::Event(cse) => cse.set_kill_watcher(tx)?,
+            Self::Doc(csd) => csd.set_kill_watcher(tx)?,
         }
+        Ok(())
     }
-    pub(crate) fn client(&self) -> &crate::Client {
+    pub(crate) fn client(&self) -> Result<&crate::Client> {
         match self {
             Self::Event(cse) => cse.client(),
             Self::Doc(csd) => csd.client(),
@@ -186,32 +183,6 @@ impl ClientEntity {
         }
     }
 
-    /// Gets a list of all of the events of the requested event types that occurred on this client.
-    /// Ignores any event with a name in the ignore list. Also ignores all configureFailPoint
-    /// events.
-    pub(crate) fn get_filtered_events(&self, expected_type: ExpectedEventType) -> Vec<Event> {
-        self.events
-            .all()
-            .into_iter()
-            .filter(|event| {
-                if !expected_type.matches(event) {
-                    return false;
-                }
-                if let Event::Command(cev) = event {
-                    if !self.allow_command_event(cev) {
-                        return false;
-                    }
-                }
-                if let Some(observe_events) = self.observe_events.as_ref() {
-                    if !observe_events.iter().any(|observe| observe.matches(event)) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect()
-    }
-
     pub(crate) fn matching_events(
         &self,
         expected: &ExpectedEvent,
@@ -251,7 +222,7 @@ impl ClientEntity {
     }
 
     /// Returns `true` if a given `CommandEvent` is allowed to be observed.
-    fn allow_command_event(&self, event: &CommandEvent) -> bool {
+    pub(crate) fn allow_command_event(&self, event: &CommandEvent) -> bool {
         if event.command_name() == "configureFailPoint" {
             return false;
         }
@@ -418,42 +389,42 @@ impl Entity {
     pub(crate) fn as_client(&self) -> &ClientEntity {
         match self {
             Self::Client(client) => client,
-            _ => panic!("Expected client entity, got {:?}", &self),
+            _ => panic!("Expected client entity, got {self:?}"),
         }
     }
 
     pub(crate) fn as_mut_client(&mut self) -> &mut ClientEntity {
         match self {
             Self::Client(client) => client,
-            _ => panic!("Expected client, got {:?}", &self),
+            _ => panic!("Expected client, got {self:?}"),
         }
     }
 
     pub(crate) fn as_database(&self) -> &Database {
         match self {
             Self::Database(database) => database,
-            _ => panic!("Expected database entity, got {:?}", &self),
+            _ => panic!("Expected database entity, got {self:?}"),
         }
     }
 
     pub(crate) fn as_collection(&self) -> &Collection<Document> {
         match self {
             Self::Collection(collection) => collection,
-            _ => panic!("Expected collection entity, got {:?}", &self),
+            _ => panic!("Expected collection entity, got {self:?}"),
         }
     }
 
     pub(crate) fn as_session_entity(&self) -> &SessionEntity {
         match self {
             Self::Session(client_session) => client_session,
-            _ => panic!("Expected client session entity, got {:?}", &self),
+            _ => panic!("Expected client session entity, got {self:?}"),
         }
     }
 
     pub fn as_bucket_entity(&self) -> &GridFsBucket {
         match self {
             Self::Bucket(gridfs_bucket) => gridfs_bucket,
-            _ => panic!("Expected bucket entity, got {:?}", &self),
+            _ => panic!("Expected bucket entity, got {self:?}"),
         }
     }
 
@@ -461,21 +432,21 @@ impl Entity {
         match self {
             Self::Session(client_session) => &mut *client_session,
             Self::SessionPtr(ptr) => unsafe { &mut *ptr.0 },
-            _ => panic!("Expected mutable client session entity, got {:?}", &self),
+            _ => panic!("Expected mutable client session entity, got {self:?}"),
         }
     }
 
     pub(crate) fn as_bson(&self) -> &Bson {
         match self {
             Self::Bson(bson) => bson,
-            _ => panic!("Expected BSON entity, got {:?}", &self),
+            _ => panic!("Expected BSON entity, got {self:?}"),
         }
     }
 
     pub(crate) fn as_mut_cursor(&mut self) -> &mut TestCursor {
         match self {
             Self::Cursor(cursor) => cursor,
-            _ => panic!("Expected cursor, got {:?}", &self),
+            _ => panic!("Expected cursor, got {self:?}"),
         }
     }
 
@@ -496,7 +467,7 @@ impl Entity {
     pub(crate) fn into_cursor(self) -> TestCursor {
         match self {
             Self::Cursor(cursor) => cursor,
-            _ => panic!("Expected cursor, got {:?}", &self),
+            _ => panic!("Expected cursor, got {self:?}"),
         }
     }
 
@@ -509,9 +480,11 @@ impl Entity {
             Entity::Session(session) => Some(session.client().topology().id),
             Entity::Bucket(bucket) => Some(bucket.client().topology().id),
             Entity::Cursor(cursor) => match cursor {
-                TestCursor::Normal(cursor) => Some(cursor.lock().await.client().topology().id),
-                TestCursor::Session { cursor, .. } => Some(cursor.client().topology().id),
-                TestCursor::ChangeStream(cs) => Some(cs.lock().await.client().topology().id),
+                TestCursor::Normal(cursor) => {
+                    Some(cursor.lock().await.raw().ok()?.client().topology().id)
+                }
+                TestCursor::Session { cursor, .. } => Some(cursor.raw().client().topology().id),
+                TestCursor::ChangeStream(cs) => Some(cs.lock().await.client().ok()?.topology().id),
                 TestCursor::Closed => None,
             },
             _ => None,
@@ -522,7 +495,7 @@ impl Entity {
     pub fn as_client_encryption(&self) -> &Arc<crate::client_encryption::ClientEncryption> {
         match self {
             Self::ClientEncryption(ce) => ce,
-            _ => panic!("Expected ClientEncryption, got {:?}", &self),
+            _ => panic!("Expected ClientEncryption, got {self:?}"),
         }
     }
 }

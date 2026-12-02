@@ -15,6 +15,7 @@ pub mod client;
 pub mod command;
 pub mod cursor;
 pub mod drop;
+pub mod dispatch;
 pub mod error;
 pub mod event;
 pub mod find;

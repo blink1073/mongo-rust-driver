@@ -39,6 +39,7 @@ use crate::{
         get_server_parameters,
         get_topology,
         server_version_matches,
+        Dsc,
         Event,
         Serverless,
         DEFAULT_URI,
@@ -92,6 +93,7 @@ pub(crate) struct RunOnRequirement {
     auth: Option<bool>,
     csfle: Option<Csfle>,
     auth_mechanism: Option<AuthMechanism>,
+    dsc: Option<Dsc>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,14 +176,12 @@ impl RunOnRequirement {
                 #[cfg(feature = "in-use-encryption")]
                 Csfle::Version {
                     min_libmongocrypt_version,
-                } => {
-                    if crate::test::mongocrypt_version_lt(min_libmongocrypt_version) {
-                        return Err(format!(
-                            "requires at least libmongocrypt version {min_libmongocrypt_version} \
-                             but using version {},",
-                            mongocrypt::version()
-                        ));
-                    }
+                } if crate::test::mongocrypt_version_lt(min_libmongocrypt_version) => {
+                    return Err(format!(
+                        "requires at least libmongocrypt version {min_libmongocrypt_version} but \
+                         using version {}",
+                        mongocrypt::version()
+                    ));
                 }
                 _ => {}
             }
@@ -195,6 +195,11 @@ impl RunOnRequirement {
             if !actual_mechanism.is_some_and(|actual_mechanism| actual_mechanism == auth_mechanism)
             {
                 return Err(format!("requires {auth_mechanism:?} auth mechanism"));
+            }
+        }
+        if let Some(ref dsc) = self.dsc {
+            if !dsc.can_run() {
+                return Err(format!("dsc requirement {dsc:?} not met"));
             }
         }
         Ok(())

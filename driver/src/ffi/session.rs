@@ -148,7 +148,7 @@ unsafe fn parse_session_options(
 /// - `client` must be a valid pointer to a MongoClient.
 /// - `options` can be null (use defaults) or a valid pointer to SessionOptionsFFI.
 /// - `error_out` can be null (errors ignored) or a valid pointer to an error pointer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_session_start(
     client: *mut MongoClient,
     options: *const SessionOptions,
@@ -202,7 +202,7 @@ pub unsafe extern "C" fn mongo_session_start(
 /// # Safety
 ///
 /// - `session` must be a valid pointer to a Session, or null (no-op).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_session_end(session: *mut ClientSession) {
     if !session.is_null() {
         let _ = Box::from_raw(session);
@@ -218,7 +218,7 @@ pub unsafe extern "C" fn mongo_session_end(session: *mut ClientSession) {
 /// - `options` can be null (use defaults) or a valid pointer to TransactionOptionsFFI.
 /// - `callback` will be invoked when the operation completes.
 /// - `userdata` is passed to the callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_session_start_transaction(
     client: *mut MongoClient,
     session: *mut ClientSession,
@@ -276,7 +276,7 @@ pub unsafe extern "C" fn mongo_session_start_transaction(
 /// - `session` must be a valid pointer to a Session with an active transaction.
 /// - `callback` will be invoked when the operation completes.
 /// - `userdata` is passed to the callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_session_commit_transaction(
     client: *mut MongoClient,
     session: *mut ClientSession,
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn mongo_session_commit_transaction(
 /// - `session` must be a valid pointer to a Session with an active transaction.
 /// - `callback` will be invoked when the operation completes.
 /// - `userdata` is passed to the callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_session_abort_transaction(
     client: *mut MongoClient,
     session: *mut ClientSession,

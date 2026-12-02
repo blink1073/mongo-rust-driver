@@ -1,17 +1,18 @@
 use futures_util::FutureExt;
 
+#[cfg(feature = "opentelemetry")]
+use crate::operation::Operation;
 use crate::{
     bson_compat::{cstr, CStr},
-    cmap::{conn::PinnedConnectionHandle, Command, RawCommandResponse, StreamDescription},
-    concern::WriteConcern,
-    cursor::CursorSpecification,
-    error::{Error, Result},
-    operation::{run_command::RunCommand, Operation, SERVER_4_4_0_WIRE_VERSION},
-    options::{RunCursorCommandOptions, SelectionCriteria},
+    cmap::RawCommandResponse,
+    cursor::common::CursorSpecification,
+    error::Result,
+    operation::{run_command::RunCommand, OperationImpl, Wrapped, WrappedOperation},
+    options::RunCursorCommandOptions,
     BoxFuture,
 };
 
-use super::ExecutionContext;
+use super::ResponseContext;
 
 #[derive(Debug, Clone)]
 pub(crate) struct RunCursorCommand<'conn> {
@@ -31,89 +32,36 @@ impl<'conn> RunCursorCommand<'conn> {
     }
 }
 
-impl Operation for RunCursorCommand<'_> {
+impl<'conn> WrappedOperation for RunCursorCommand<'conn> {
+    type Wrapped = RunCommand<'conn>;
     type O = CursorSpecification;
-
     const NAME: &'static CStr = cstr!("run_cursor_command");
-
     const ZERO_COPY: bool = true;
 
-    fn build(&mut self, description: &StreamDescription) -> Result<Command> {
-        self.run_command.build(description)
+    fn wrapped(&self) -> &Self::Wrapped {
+        &self.run_command
     }
 
-    fn extract_at_cluster_time(
-        &self,
-        response: &crate::bson::RawDocument,
-    ) -> Result<Option<crate::bson::Timestamp>> {
-        self.run_command.extract_at_cluster_time(response)
-    }
-
-    fn handle_error(&self, error: Error) -> Result<Self::O> {
-        Err(error)
-    }
-
-    fn selection_criteria(&self) -> super::Feature<&SelectionCriteria> {
-        self.run_command.selection_criteria()
-    }
-
-    fn read_concern(&self) -> super::Feature<&crate::options::ReadConcern> {
-        self.run_command.read_concern()
-    }
-
-    fn write_concern(&self) -> super::Feature<&WriteConcern> {
-        self.run_command.write_concern()
-    }
-
-    fn supports_sessions(&self) -> bool {
-        self.run_command.supports_sessions()
-    }
-
-    fn retryability(&self) -> crate::operation::Retryability {
-        self.run_command.retryability()
-    }
-
-    fn update_for_retry(&mut self) {
-        self.run_command.update_for_retry()
-    }
-
-    fn override_criteria(&self) -> super::OverrideCriteriaFn {
-        self.run_command.override_criteria()
-    }
-
-    fn pinned_connection(&self) -> Option<&PinnedConnectionHandle> {
-        self.run_command.pinned_connection()
-    }
-
-    fn name(&self) -> &CStr {
-        self.run_command.name()
-    }
-
-    fn target(&self) -> super::OperationTarget {
-        self.run_command.target()
+    fn wrapped_mut(&mut self) -> &mut Self::Wrapped {
+        &mut self.run_command
     }
 
     fn handle_response<'a>(
         &'a self,
         response: std::borrow::Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
+        context: ResponseContext<'a>,
     ) -> BoxFuture<'a, Result<Self::O>> {
         async move {
-            let description = context.connection.stream_description()?;
-
-            // The comment should only be propagated to getMore calls on 4.4+.
-            let comment = if description.max_wire_version.unwrap_or(0) < SERVER_4_4_0_WIRE_VERSION {
-                None
-            } else {
-                self.options.as_ref().and_then(|opts| opts.comment.clone())
-            };
-
             CursorSpecification::new(
                 response.into_owned(),
-                description.server_address.clone(),
+                context
+                    .connection
+                    .stream_description()?
+                    .server_address
+                    .clone(),
                 self.options.as_ref().and_then(|opts| opts.batch_size),
                 self.options.as_ref().and_then(|opts| opts.max_time),
-                comment,
+                self.options.as_ref().and_then(|opts| opts.comment.clone()),
             )
         }
         .boxed()
@@ -121,6 +69,10 @@ impl Operation for RunCursorCommand<'_> {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for RunCursorCommand<'_> {
+    type Kind = Wrapped;
 }
 
 #[cfg(feature = "opentelemetry")]

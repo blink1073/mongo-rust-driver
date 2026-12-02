@@ -12,7 +12,7 @@ use crate::{
     coll::options::InsertOneOptions,
     ffi::{
         types::{BsonArray, ContextExt},
-        utils::with_err_callback,
+        utils::{with_callback, with_err_callback},
     },
 };
 
@@ -55,7 +55,7 @@ pub struct InsertOneResult {
 /// - `comment` can be null or a valid pointer to a BsonValue
 /// - `callback` must be a valid function pointer
 /// - `userdata` can be any value and will be passed to the callback
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_insert_one(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -67,7 +67,7 @@ pub unsafe extern "C" fn mongo_insert_one(
     callback: InsertOneCallback,
     userdata: *mut c_void,
 ) {
-    let (coll, raw_doc, options) = with_err_callback!(callback, userdata, || {
+    let (coll, raw_doc_buf, options) = with_err_callback!(callback, userdata, || {
         use crate::error::Error;
 
         // Validate required arguments
@@ -89,7 +89,10 @@ pub unsafe extern "C" fn mongo_insert_one(
             .collection::<Document>(coll_name_str);
 
         let doc_bson = &*document;
-        let raw_doc = doc_bson.as_raw_doc()?;
+        // Copy the document into an owned buffer: the spawned task below
+        // outlives this call, and the caller's bytes are only pinned by its
+        // frame for the duration of a blocking wait (PYTHON-6301).
+        let raw_doc_buf = doc_bson.as_raw_doc()?.to_owned();
 
         // Build InsertOneOptions
         let mut options = InsertOneOptions::default();
@@ -102,26 +105,25 @@ pub unsafe extern "C" fn mongo_insert_one(
         }
         options.write_concern = ctx.write_concern()?;
 
-        Ok((coll, raw_doc, options))
+        Ok((coll, raw_doc_buf, options))
     });
 
     let session_ref = ctx.session();
     let userdata_ptr = userdata as usize;
     let client_ref = &*client;
+    let dispatcher = client_ref.dispatcher;
     client_ref.runtime.spawn(async move {
         let result = coll
-            .insert_one_raw(raw_doc, Some(options), session_ref)
+            .insert_one_raw(&raw_doc_buf, Some(options), session_ref)
             .await;
 
         let userdata = userdata_ptr as *mut c_void;
-        with_err_callback!(callback, userdata, || {
+        with_callback(callback, userdata, dispatcher, || {
             let result = result?;
             let owned_id = OwnedBsonValue::from_bson(&result.inserted_id)?;
-            let out = InsertOneResult {
+            Ok(InsertOneResult {
                 inserted_id: owned_id,
-            };
-            callback(userdata, &out, std::ptr::null());
-            Ok(())
+            })
         });
     });
 }
@@ -150,7 +152,7 @@ pub struct InsertedId {
 }
 
 /// Insert multiple documents into a collection.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_insert_many(
     client: *mut MongoClient,
     ctx: *const OperationContext,

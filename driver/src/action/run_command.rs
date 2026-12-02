@@ -22,6 +22,7 @@ use super::{
     export_doc,
     option_setters,
     options_doc,
+    ActionSession,
     ExplicitSession,
     ImplicitSession,
 };
@@ -168,13 +169,9 @@ impl<'a> RunCommand<'a> {
         self.session = Some(value.into());
         self
     }
-}
 
-#[action_impl]
-impl<'a> Action for RunCommand<'a> {
-    type Future = RunCommandFuture;
-
-    async fn execute(self) -> Result<Document> {
+    /// Run the command, returning the output as a `RawDocumentBuf`.
+    pub async fn as_raw(self) -> Result<RawDocumentBuf> {
         let mut selection_criteria = self.options.and_then(|o| o.selection_criteria);
         let command = self.command?;
         if let Some(session) = &self.session {
@@ -210,6 +207,15 @@ impl<'a> Action for RunCommand<'a> {
     }
 }
 
+#[action_impl]
+impl<'a> Action for RunCommand<'a> {
+    type Future = RunCommandFuture;
+
+    async fn execute(self) -> Result<Document> {
+        Ok(self.as_raw().await?.try_into()?)
+    }
+}
+
 /// Runs a database-level command and returns a cursor to the response.  Create with
 /// [`Database::run_cursor_command`].
 #[must_use]
@@ -239,6 +245,22 @@ impl<'a> RunCursorCommand<'a, ImplicitSession> {
     }
 }
 
+impl<'a, S: ActionSession<'a>> RunCursorCommand<'a, S> {
+    async fn exec_generic<C: crate::cursor::NewCursor>(self) -> Result<C> {
+        let selection_criteria = self
+            .options
+            .as_ref()
+            .and_then(|options| options.selection_criteria.clone());
+        let rcc =
+            run_command::RunCommand::new(self.db.clone(), self.command?, selection_criteria, None);
+        let mut rc_command = run_cursor_command::RunCursorCommand::new(rcc, self.options)?;
+        let client = self.db.client();
+        client
+            .execute_cursor_operation(&mut rc_command, &mut self.session.into_exec_context())
+            .await
+    }
+}
+
 #[action_impl(sync = crate::sync::Cursor<Document>)]
 impl<'a> Action for RunCursorCommand<'a, ImplicitSession> {
     type Future = RunCursorCommandFuture;
@@ -249,18 +271,6 @@ impl<'a> Action for RunCursorCommand<'a, ImplicitSession> {
 }
 
 impl<'a> RunCursorCommand<'a, ImplicitSession> {
-    async fn exec_generic<C: crate::cursor::NewCursor>(self) -> Result<C> {
-        let selection_criteria = self
-            .options
-            .as_ref()
-            .and_then(|options| options.selection_criteria.clone());
-        let rcc =
-            run_command::RunCommand::new(self.db.clone(), self.command?, selection_criteria, None);
-        let mut rc_command = run_cursor_command::RunCursorCommand::new(rcc, self.options)?;
-        let client = self.db.client();
-        client.execute_cursor_operation(&mut rc_command, None).await
-    }
-
     /// Execute this command, returning a cursor that provides results in zero-copy raw batches.
     pub async fn batch(self) -> Result<crate::raw_batch_cursor::RawBatchCursor> {
         self.exec_generic().await
@@ -277,20 +287,6 @@ impl<'a> Action for RunCursorCommand<'a, ExplicitSession<'a>> {
 }
 
 impl<'a> RunCursorCommand<'a, ExplicitSession<'a>> {
-    async fn exec_generic<C: crate::cursor::NewCursor>(self) -> Result<C> {
-        let selection_criteria = self
-            .options
-            .as_ref()
-            .and_then(|options| options.selection_criteria.clone());
-        let rcc =
-            run_command::RunCommand::new(self.db.clone(), self.command?, selection_criteria, None);
-        let mut rc_command = run_cursor_command::RunCursorCommand::new(rcc, self.options)?;
-        let client = self.db.client();
-        client
-            .execute_cursor_operation(&mut rc_command, Some(self.session.0))
-            .await
-    }
-
     /// Execute this command, returning a cursor that provides results in zero-copy raw batches.
     pub async fn batch(self) -> Result<crate::raw_batch_cursor::SessionRawBatchCursor> {
         self.exec_generic().await

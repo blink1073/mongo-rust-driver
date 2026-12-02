@@ -6,12 +6,12 @@ use crate::{
     cmap::{Command, RawCommandResponse, StreamDescription},
     coll::options::DistinctOptions,
     error::Result,
-    operation::{OperationWithDefaults, Retryability},
-    options::SelectionCriteria,
+    operation::{Base, BaseOperation, OperationImpl, Retryability},
+    options::{ClientOptions, SelectionCriteria},
     Collection,
 };
 
-use super::{append_options_to_raw_document, ExecutionContext};
+use super::{append_options_to_raw_document, ResponseContext};
 
 pub(crate) struct Distinct {
     target: Collection<Document>,
@@ -36,7 +36,7 @@ impl Distinct {
     }
 }
 
-impl OperationWithDefaults for Distinct {
+impl BaseOperation for Distinct {
     type O = Vec<Bson>;
 
     const NAME: &'static CStr = cstr!("distinct");
@@ -65,7 +65,7 @@ impl OperationWithDefaults for Distinct {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         let response: Response = response.body()?;
         Ok(response.values)
@@ -78,8 +78,8 @@ impl OperationWithDefaults for Distinct {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
-        Retryability::Read
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        Retryability::read(options)
     }
 
     fn read_concern(&self) -> super::Feature<&crate::options::ReadConcern> {
@@ -95,6 +95,10 @@ impl OperationWithDefaults for Distinct {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for Distinct {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

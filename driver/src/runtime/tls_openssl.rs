@@ -12,7 +12,7 @@ use crate::{
     error::{Error, ErrorKind, Result},
 };
 
-pub(super) type TlsStream<T> = SslStream<T>;
+pub(crate) type TlsStream<T> = SslStream<T>;
 
 /// Configuration required to use TLS. Creating this is expensive, so its best to cache this value
 /// and reuse it for multiple connections.
@@ -40,7 +40,7 @@ impl TlsConfig {
     }
 }
 
-pub(super) async fn tls_connect<T: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn tls_connect<T: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     tcp_stream: T,
     cfg: &TlsConfig,
@@ -91,7 +91,7 @@ fn make_openssl_connector(cfg: TlsOptions) -> Result<SslConnector> {
     }
     if let Some(path) = cert_key_file_path {
         builder
-            .set_certificate_file(path.clone(), SslFiletype::PEM)
+            .set_certificate_chain_file(path.clone())
             .map_err(openssl_err)?;
         // Inner fn so the cert-key-password path can early return
         let handle_private_key = || -> Result<()> {

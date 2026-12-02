@@ -7,14 +7,14 @@ use crate::{
     bson_compat::{cstr, CStr},
     bson_util,
     cmap::{Command, RawCommandResponse, StreamDescription},
-    error::{convert_insert_many_error, Result},
-    operation::{OperationWithDefaults, Retryability, WriteResponseBody},
-    options::{UpdateModifications, UpdateOptions, WriteConcern},
+    error::Result,
+    operation::{Base, BaseOperation, OperationImpl, Retryability},
+    options::{ClientOptions, UpdateModifications, UpdateOptions, WriteConcern},
     results::UpdateResult,
     Collection,
 };
 
-use super::ExecutionContext;
+use super::ResponseContext;
 
 #[derive(Clone, Debug)]
 pub(crate) enum UpdateOrReplace {
@@ -94,7 +94,7 @@ impl Update {
     }
 }
 
-impl OperationWithDefaults for Update {
+impl BaseOperation for Update {
     type O = UpdateResult;
 
     const NAME: &'static CStr = cstr!("update");
@@ -164,10 +164,10 @@ impl OperationWithDefaults for Update {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        let response: WriteResponseBody<UpdateBody> = response.body()?;
-        response.validate().map_err(convert_insert_many_error)?;
+        response.validate_single_write()?;
+        let response: UpdateBody = response.body()?;
 
         let modified_count = response.n_modified;
         let upserted_id = response
@@ -177,11 +177,7 @@ impl OperationWithDefaults for Update {
             .and_then(|doc| doc.get("_id"))
             .cloned();
 
-        let matched_count = if upserted_id.is_some() {
-            0
-        } else {
-            response.body.n
-        };
+        let matched_count = if upserted_id.is_some() { 0 } else { response.n };
 
         Ok(UpdateResult {
             matched_count,
@@ -197,12 +193,16 @@ impl OperationWithDefaults for Update {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
         if self.multi != Some(true) {
-            Retryability::Write
+            Retryability::write(options)
         } else {
             Retryability::None
         }
+    }
+
+    fn is_backpressure_retryable(&self, options: &crate::options::ClientOptions) -> bool {
+        options.retry_writes != Some(false)
     }
 
     fn target(&self) -> super::OperationTarget {
@@ -211,6 +211,10 @@ impl OperationWithDefaults for Update {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for Update {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

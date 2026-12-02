@@ -26,7 +26,6 @@ use crate::{
         RawDocumentBuf,
     },
     client_encryption::{
-        AwsMasterKey,
         AzureMasterKey,
         ClientEncryption,
         EncryptKey,
@@ -71,6 +70,7 @@ use super::{
     validate_roundtrip,
     Result,
     AWS_KMS,
+    AWS_MASTER_KEY,
     DISABLE_CRYPT_SHARED,
     EXTRA_OPTIONS,
     KV_NAMESPACE,
@@ -121,13 +121,6 @@ async fn custom_key_material() -> Result<()> {
 // Prose test 4. BSON Size Limits and Batch Splitting
 #[tokio::test]
 async fn bson_size_limits() -> Result<()> {
-    if *DISABLE_CRYPT_SHARED && server_version_gte(7, 0).await {
-        log_uncaptured(
-            "skipping BSON size limits test on mongocryptd due to SERVER-118428: server >= 7.0",
-        );
-        return Ok(());
-    }
-
     const STRING_LEN_2_MIB: usize = 2_097_152;
 
     // Setup: db initialization.
@@ -327,18 +320,9 @@ mod custom_endpoint {
     async fn custom_endpoint_aws_ok(endpoint: Option<String>) -> Result<()> {
         let client_encryption = custom_endpoint_setup(true).await?;
 
-        let key_id = client_encryption
-            .create_data_key(
-                AwsMasterKey::builder()
-                    .region("us-east-1")
-                    .key(
-                        "arn:aws:kms:us-east-1:579766882180:key/\
-                         89fcc2c4-08b0-4bd9-9f25-e30687b580d0",
-                    )
-                    .endpoint(endpoint)
-                    .build(),
-            )
-            .await?;
+        let mut master_key = AWS_MASTER_KEY.clone();
+        master_key.endpoint = endpoint;
+        let key_id = client_encryption.create_data_key(master_key).await?;
         validate_roundtrip(&client_encryption, key_id).await?;
 
         Ok(())
@@ -385,18 +369,9 @@ mod custom_endpoint {
     async fn aws_invalid_region() -> Result<()> {
         let client_encryption = custom_endpoint_setup(true).await?;
 
-        let result = client_encryption
-            .create_data_key(
-                AwsMasterKey::builder()
-                    .region("us-east-1")
-                    .key(
-                        "arn:aws:kms:us-east-1:579766882180:key/\
-                         89fcc2c4-08b0-4bd9-9f25-e30687b580d0",
-                    )
-                    .endpoint(Some("kms.us-east-2.amazonaws.com".to_string()))
-                    .build(),
-            )
-            .await;
+        let mut master_key = AWS_MASTER_KEY.clone();
+        master_key.endpoint = Some("kms.us-east-2.amazonaws.com".to_string());
+        let result = client_encryption.create_data_key(master_key).await;
         assert!(result.unwrap_err().is_csfle_error());
 
         Ok(())
@@ -407,18 +382,9 @@ mod custom_endpoint {
     async fn aws_invalid_domain() -> Result<()> {
         let client_encryption = custom_endpoint_setup(true).await?;
 
-        let result = client_encryption
-            .create_data_key(
-                AwsMasterKey::builder()
-                    .region("us-east-1")
-                    .key(
-                        "arn:aws:kms:us-east-1:579766882180:key/\
-                         89fcc2c4-08b0-4bd9-9f25-e30687b580d0",
-                    )
-                    .endpoint(Some("doesnotexist.invalid".to_string()))
-                    .build(),
-            )
-            .await;
+        let mut master_key = AWS_MASTER_KEY.clone();
+        master_key.endpoint = Some("doesnotexist.invalid".to_string());
+        let result = client_encryption.create_data_key(master_key).await;
         assert!(result.unwrap_err().is_network_error());
 
         Ok(())
@@ -428,8 +394,8 @@ mod custom_endpoint {
     #[tokio::test]
     async fn azure() -> Result<()> {
         let master_key = AzureMasterKey::builder()
-            .key_vault_endpoint("key-vault-csfle.vault.azure.net")
-            .key_name("key-name-csfle")
+            .key_vault_endpoint("drivers-3392-key-vault.vault.azure.net")
+            .key_name("drivers-3392-keyname")
             .build();
 
         let client_encryption = custom_endpoint_setup(true).await?;
@@ -674,6 +640,75 @@ mod bypass_spawning_mongocryptd {
     async fn bypass_query_analysis() -> Result<()> {
         bypass_mongocryptd_unencrypted_insert(Bypass::QueryAnalysis).await
     }
+}
+
+// Command spans must record the encrypted payload, not the plaintext.
+#[cfg(feature = "opentelemetry")]
+#[tokio::test]
+async fn otel_command_span_encrypted_payload() -> Result<()> {
+    use crate::otel::testing::{ClientTracing, ObserveTracingMessages};
+
+    // Setup: key vault, collection with a schema requiring encryption of "encrypted".
+    let client_test = Client::for_test().await;
+    client_test
+        .database("keyvault")
+        .collection::<Document>("datakeys")
+        .drop()
+        .await?;
+    client_test
+        .database("db")
+        .collection::<Document>("coll")
+        .drop()
+        .await?;
+    client_test
+        .database("keyvault")
+        .collection::<Document>("datakeys")
+        .insert_one(load_testdata("external/external-key.json")?)
+        .write_concern(WriteConcern::majority())
+        .await?;
+    client_test
+        .database("db")
+        .create_collection("coll")
+        .validator(doc! { "$jsonSchema": load_testdata("external/external-schema.json")? })
+        .await?;
+
+    // Encrypted client with command payload tracing enabled.
+    let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages {
+        enable_command_payload: Some(true),
+    });
+    let mut opts = get_client_options().await.clone();
+    opts.tracing = Some(tracing_opts);
+    let client_encrypted =
+        Client::encrypted_builder(opts, KV_NAMESPACE.clone(), vec![LOCAL_KMS.clone()])?
+            .extra_options(EXTRA_OPTIONS.clone())
+            .disable_crypt_shared(*DISABLE_CRYPT_SHARED)
+            .build()
+            .await?;
+
+    client_encrypted
+        .database("db")
+        .collection::<Document>("coll")
+        .insert_one(doc! { "_id": 0, "encrypted": "string0" })
+        .await?;
+
+    // The insert command span's query text must contain ciphertext and not the plaintext.
+    let spans = tracing.get_spans();
+    let cmd_span = spans
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|s| s.name == "insert")
+        .expect("insert command span");
+    let text = cmd_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "db.query.text")
+        .expect("db.query.text")
+        .value
+        .to_string();
+    assert!(!text.contains("string0"), "plaintext leaked: {text}");
+    assert!(text.contains("$binary"), "no ciphertext found: {text}");
+
+    Ok(())
 }
 
 // Prose test 9. Deadlock Tests
@@ -939,69 +974,72 @@ mod deadlock {
 mod explicit_encryption {
     use super::*;
 
-    struct ExplicitEncryptionTestData {
+    struct TestData {
         key1_id: Binary,
         client_encryption: ClientEncryption,
         encrypted_client: Client,
     }
 
-    async fn explicit_encryption_setup() -> Result<Option<ExplicitEncryptionTestData>> {
-        if server_version_lt(6, 0).await {
-            log_uncaptured("skipping explicit encryption test: server below 6.0");
-            return Ok(None);
+    impl TestData {
+        async fn new() -> Result<Self> {
+            let key_vault_client = Client::for_test().await;
+
+            let encrypted_fields = load_testdata("data/encryptedFields.json")?;
+            let key1_document = load_testdata("data/keys/key1-document.json")?;
+            let key1_id = match key1_document.get("_id").unwrap() {
+                Bson::Binary(b) => b.clone(),
+                v => return Err(failure!("expected binary _id, got {:?}", v)),
+            };
+
+            let db = key_vault_client.database("db");
+            db.collection::<Document>("explicit_encryption")
+                .drop()
+                .encrypted_fields(encrypted_fields.clone())
+                .await?;
+            db.create_collection("explicit_encryption")
+                .encrypted_fields(encrypted_fields)
+                .await?;
+
+            let encrypted_fields_c10 = load_testdata("data/encryptedFields-c10.json")?;
+            db.collection::<Document>("explicit_encryption_c10")
+                .drop()
+                .encrypted_fields(encrypted_fields_c10.clone())
+                .await?;
+            db.create_collection("explicit_encryption_c10")
+                .encrypted_fields(encrypted_fields_c10)
+                .await?;
+
+            let keyvault = key_vault_client.database("keyvault");
+            keyvault.collection::<Document>("datakeys").drop().await?;
+            keyvault.create_collection("datakeys").await?;
+            keyvault
+                .collection::<Document>("datakeys")
+                .insert_one(key1_document)
+                .write_concern(WriteConcern::majority())
+                .await?;
+
+            let client_encryption = ClientEncryption::new(
+                key_vault_client.into_client(),
+                KV_NAMESPACE.clone(),
+                vec![LOCAL_KMS.clone()],
+            )?;
+            let encrypted_client = Client::encrypted_builder(
+                get_client_options().await.clone(),
+                KV_NAMESPACE.clone(),
+                vec![LOCAL_KMS.clone()],
+            )?
+            .bypass_query_analysis(true)
+            .extra_options(EXTRA_OPTIONS.clone())
+            .disable_crypt_shared(*DISABLE_CRYPT_SHARED)
+            .build()
+            .await?;
+
+            Ok(TestData {
+                key1_id,
+                client_encryption,
+                encrypted_client,
+            })
         }
-        if topology_is_standalone().await {
-            log_uncaptured("skipping explicit encryption test: cannot run on standalone");
-            return Ok(None);
-        }
-
-        let key_vault_client = Client::for_test().await;
-
-        let encrypted_fields = load_testdata("data/encryptedFields.json")?;
-        let key1_document = load_testdata("data/keys/key1-document.json")?;
-        let key1_id = match key1_document.get("_id").unwrap() {
-            Bson::Binary(b) => b.clone(),
-            v => return Err(failure!("expected binary _id, got {:?}", v)),
-        };
-
-        let db = key_vault_client.database("db");
-        db.collection::<Document>("explicit_encryption")
-            .drop()
-            .encrypted_fields(encrypted_fields.clone())
-            .await?;
-        db.create_collection("explicit_encryption")
-            .encrypted_fields(encrypted_fields)
-            .await?;
-        let keyvault = key_vault_client.database("keyvault");
-        keyvault.collection::<Document>("datakeys").drop().await?;
-        keyvault.create_collection("datakeys").await?;
-        keyvault
-            .collection::<Document>("datakeys")
-            .insert_one(key1_document)
-            .write_concern(WriteConcern::majority())
-            .await?;
-
-        let client_encryption = ClientEncryption::new(
-            key_vault_client.into_client(),
-            KV_NAMESPACE.clone(),
-            vec![LOCAL_KMS.clone()],
-        )?;
-        let encrypted_client = Client::encrypted_builder(
-            get_client_options().await.clone(),
-            KV_NAMESPACE.clone(),
-            vec![LOCAL_KMS.clone()],
-        )?
-        .bypass_query_analysis(true)
-        .extra_options(EXTRA_OPTIONS.clone())
-        .disable_crypt_shared(*DISABLE_CRYPT_SHARED)
-        .build()
-        .await?;
-
-        Ok(Some(ExplicitEncryptionTestData {
-            key1_id,
-            client_encryption,
-            encrypted_client,
-        }))
     }
 
     // can insert encrypted indexed and find
@@ -1011,10 +1049,7 @@ mod explicit_encryption {
             return Ok(());
         }
 
-        let testdata = match explicit_encryption_setup().await? {
-            Some(t) => t,
-            None => return Ok(()),
-        };
+        let testdata = TestData::new().await?;
         let enc_coll = testdata
             .encrypted_client
             .database("db")
@@ -1064,14 +1099,11 @@ mod explicit_encryption {
             return Ok(());
         }
 
-        let testdata = match explicit_encryption_setup().await? {
-            Some(t) => t,
-            None => return Ok(()),
-        };
+        let testdata = TestData::new().await?;
         let enc_coll = testdata
             .encrypted_client
             .database("db")
-            .collection::<Document>("explicit_encryption");
+            .collection::<Document>("explicit_encryption_c10");
 
         for _ in 0..10 {
             let insert_payload = testdata
@@ -1096,30 +1128,10 @@ mod explicit_encryption {
                 Algorithm::Indexed,
             )
             .query_type("equality".to_string())
-            .contention_factor(0)
-            .await?;
-        let found: Vec<_> = enc_coll
-            .find(doc! { "encryptedIndexed": find_payload })
-            .await?
-            .try_collect()
-            .await?;
-        assert!(found.len() < 10);
-        for doc in found {
-            assert_eq!("encrypted indexed value", doc.get_str("encryptedIndexed")?);
-        }
-
-        let find_payload2 = testdata
-            .client_encryption
-            .encrypt(
-                "encrypted indexed value",
-                EncryptKey::Id(testdata.key1_id.clone()),
-                Algorithm::Indexed,
-            )
-            .query_type("equality")
             .contention_factor(10)
             .await?;
         let found: Vec<_> = enc_coll
-            .find(doc! { "encryptedIndexed": find_payload2 })
+            .find(doc! { "encryptedIndexed": find_payload })
             .await?
             .try_collect()
             .await?;
@@ -1138,10 +1150,7 @@ mod explicit_encryption {
             return Ok(());
         }
 
-        let testdata = match explicit_encryption_setup().await? {
-            Some(t) => t,
-            None => return Ok(()),
-        };
+        let testdata = TestData::new().await?;
         let enc_coll = testdata
             .encrypted_client
             .database("db")
@@ -1180,10 +1189,7 @@ mod explicit_encryption {
             return Ok(());
         }
 
-        let testdata = match explicit_encryption_setup().await? {
-            Some(t) => t,
-            None => return Ok(()),
-        };
+        let testdata = TestData::new().await?;
 
         let raw_value = RawBson::String("encrypted indexed value".to_string());
         let payload = testdata
@@ -1211,10 +1217,7 @@ mod explicit_encryption {
             return Ok(());
         }
 
-        let testdata = match explicit_encryption_setup().await? {
-            Some(t) => t,
-            None => return Ok(()),
-        };
+        let testdata = TestData::new().await?;
 
         let raw_value = RawBson::String("encrypted unindexed value".to_string());
         let payload = testdata
@@ -1712,13 +1715,7 @@ mod auto_encryption_keys {
 
     #[tokio::test]
     async fn aws() -> Result<()> {
-        auto_encryption_keys(
-            AwsMasterKey::builder()
-                .region("us-east-1")
-                .key("arn:aws:kms:us-east-1:579766882180:key/89fcc2c4-08b0-4bd9-9f25-e30687b580d0")
-                .build(),
-        )
-        .await
+        auto_encryption_keys(AWS_MASTER_KEY.clone()).await
     }
 }
 
@@ -2533,6 +2530,106 @@ mod lookup {
     }
 }
 
+// Prose test 26. Custom AWS Credentials
+#[cfg(feature = "aws-auth")]
+mod custom_aws_credentials {
+    use aws_credential_types::{
+        provider::{
+            future::ProvideCredentials as ProvideCredentialsFuture,
+            ProvideCredentials,
+            SharedCredentialsProvider,
+        },
+        Credentials,
+    };
+    use mongocrypt::ctx::KmsProvider;
+
+    use crate::{
+        client::csfle::options::CredentialProviders,
+        test::csfle_skip_local::{FLE_AWS_KEY, FLE_AWS_SECRET},
+    };
+
+    use super::*;
+
+    // Case 1: ClientEncryption with credentialProviders and incorrect kmsProviders
+    #[tokio::test]
+    async fn case_1() {
+        let setup_client = Client::for_test().await;
+        let ce = ClientEncryption::builder(
+            setup_client.into_client(),
+            KV_NAMESPACE.clone(),
+            [AWS_KMS.clone()],
+        )
+        .credential_providers(CredentialProviders {
+            aws: Some(default_aws_provider().await),
+        })
+        .build();
+        assert!(ce.is_err());
+    }
+
+    static PROVIDER_CALLED: AtomicBool = AtomicBool::new(false);
+
+    // Case 2: ClientEncryption with credentialProviders works
+    #[tokio::test]
+    async fn case_2() {
+        let setup_client = Client::for_test().await;
+        let ce = ClientEncryption::builder(
+            setup_client.into_client(),
+            KV_NAMESPACE.clone(),
+            [(KmsProvider::aws(), doc! {}, None)],
+        )
+        .credential_providers(CredentialProviders {
+            aws: Some(SharedCredentialsProvider::new(ValidProvider)),
+        })
+        .build()
+        .unwrap();
+        ce.create_data_key(AWS_MASTER_KEY.clone()).await.unwrap();
+        assert!(PROVIDER_CALLED.load(Ordering::SeqCst));
+    }
+
+    // Case 3: AutoEncryptionOpts with credentialProviders and incorrect kmsProviders
+    #[tokio::test]
+    async fn case_3() {
+        let client = Client::encrypted_builder(
+            get_client_options().await.clone(),
+            KV_NAMESPACE.clone(),
+            [AWS_KMS.clone()],
+        )
+        .unwrap()
+        .credential_providers(CredentialProviders {
+            aws: Some(default_aws_provider().await),
+        })
+        .build()
+        .await;
+        assert!(client.is_err());
+    }
+
+    async fn default_aws_provider() -> SharedCredentialsProvider {
+        aws_config::load_defaults(aws_config::BehaviorVersion::latest())
+            .await
+            .credentials_provider()
+            .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct ValidProvider;
+
+    impl ProvideCredentials for ValidProvider {
+        fn provide_credentials<'a>(&'a self) -> ProvideCredentialsFuture<'a>
+        where
+            Self: 'a,
+        {
+            PROVIDER_CALLED.store(true, Ordering::SeqCst);
+            ProvideCredentialsFuture::ready(Ok(Credentials::new(
+                FLE_AWS_KEY.clone(),
+                FLE_AWS_SECRET.clone(),
+                None,
+                None,
+                "MongoDB URI",
+            )))
+        }
+    }
+}
+
 // FLE 2.0 Documentation Example
 #[tokio::test]
 async fn fle2_example() -> Result<()> {
@@ -2684,334 +2781,540 @@ async fn encrypt_expression_with_options() {
 }
 
 // Prose test 27. Text explicit encryption
-#[tokio::test]
-#[cfg(feature = "text-indexes-unstable")]
-async fn text_indexes_explicit_encryption() {
-    use crate::client_encryption::{PrefixOptions, SubstringOptions, SuffixOptions, TextOptions};
+mod text_indexes_explicit_encryption {
+    use crate::client_encryption::{PrefixOptions, StringOptions, SubstringOptions, SuffixOptions};
 
-    if server_version_lt(8, 2).await
-        || topology_is_standalone().await
-        || mongocrypt_version_lt("1.15.1")
-    {
-        log_uncaptured(
-            "skipping text_explicit_encryption: requires non-standalone topology, 8.2+, \
-             libmongocrypt 1.15.1+",
-        );
-        return;
+    use super::*;
+
+    macro_rules! server_check {
+        ($name:expr) => {{
+            if server_version_lt(9, 0).await
+                || topology_is_standalone().await
+                || mongocrypt_version_lt("1.21.0")
+            {
+                log_uncaptured(format!(
+                    "skipping text_indexes_explicit_encryption [{}]: requires non-standalone \
+                     topology, 9.0+, libmongocrypt 1.21.0+",
+                    $name
+                ));
+                return;
+            }
+        }};
     }
 
-    // Prefix test utils
-    let prefix_query_type = "prefixPreview";
-    let text_prefix_options = TextOptions::builder()
-        .case_sensitive(true)
-        .diacritic_sensitive(true)
-        .prefix(
-            PrefixOptions::builder()
-                .max_query_length(10)
-                .min_query_length(2)
-                .build(),
-        )
-        .build();
-    let prefix_filter = |prefix: Binary| {
+    const PREFIX_QUERY_TYPE: &str = "prefix";
+    const SUFFIX_QUERY_TYPE: &str = "suffix";
+    const SUBSTRING_QUERY_TYPE: &str = "substring";
+
+    fn prefix_filter(prefix: Binary) -> Document {
         doc! { "$expr": { "$encStrStartsWith": { "input": "$encryptedText", "prefix": prefix } } }
-    };
-
-    // Suffix test utils
-    let suffix_query_type = "suffixPreview";
-    let text_suffix_options = TextOptions::builder()
-        .case_sensitive(true)
-        .diacritic_sensitive(true)
-        .suffix(
-            SuffixOptions::builder()
-                .max_query_length(10)
-                .min_query_length(2)
-                .build(),
-        )
-        .build();
-    let suffix_filter = |suffix: Binary| {
+    }
+    fn suffix_filter(suffix: Binary) -> Document {
         doc! { "$expr": { "$encStrEndsWith": { "input": "$encryptedText", "suffix": suffix } } }
-    };
-
-    // Substring test utils
-    let substring_query_type = "substringPreview";
-    let text_substring_options = TextOptions::builder()
-        .case_sensitive(true)
-        .diacritic_sensitive(true)
-        .substring(
-            SubstringOptions::builder()
-                .max_string_length(10)
-                .max_query_length(10)
-                .min_query_length(2)
-                .build(),
-        )
-        .build();
-    let substring_filter = |substring: Binary| {
+    }
+    fn substring_filter(substring: Binary) -> Document {
         doc! { "$expr": { "$encStrContains": { "input": "$encryptedText", "substring": substring } } }
-    };
-    let substring_coll =
-        |client: &Client| client.database("db").collection::<Document>("substring");
+    }
 
-    // General utils
-    let prefix_suffix_coll = |client: &Client| {
-        client
-            .database("db")
-            .collection::<Document>("prefix-suffix")
-    };
-    let expected = doc! { "_id": 0, "encryptedText": "foobarbaz" };
-    let projection = doc! { "__safeContent__": 0 };
+    struct Setup {
+        explicit_encrypted_client: Client,
+        auto_encrypted_client: Client,
+        client_encryption: ClientEncryption,
+        key1_id: Binary,
+    }
 
-    // Case 1: can find a document by prefix
-    let (encrypted_client, client_encryption, key1_id) =
-        text_indexes_explicit_encryption_setup().await;
+    impl Setup {
+        async fn new() -> Self {
+            use crate::client_encryption::{
+                PrefixOptions,
+                StringOptions,
+                SubstringOptions,
+                SuffixOptions,
+            };
 
-    let prefix = client_encryption
-        .encrypt("foo", key1_id, Algorithm::TextPreview)
-        .query_type(prefix_query_type)
-        .contention_factor(0)
-        .text_options(text_prefix_options.clone())
-        .await
-        .unwrap();
+            let util_client = Client::for_test().await;
+            let db = util_client.database("db");
 
-    let actual = prefix_suffix_coll(&encrypted_client)
-        .find_one(prefix_filter(prefix))
-        .projection(projection.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(actual, expected);
+            let server_is_9 = server_version_gte(9, 0).await;
+            for (path, coll) in [
+                ("data/encryptedFields-prefix-suffix.json", "prefix-suffix"),
+                (
+                    "data/encryptedFields-prefix-suffix-ci-di.json",
+                    "prefix-suffix-ci-di",
+                ),
+                (
+                    "data/encryptedFields-prefix-suffix-preview.json",
+                    "prefix-suffix-preview",
+                ),
+                ("data/encryptedFields-substring.json", "substring"),
+                (
+                    "data/encryptedFields-substring-ci-di.json",
+                    "substring-ci-di",
+                ),
+                (
+                    "data/encryptedFields-substring-preview.json",
+                    "substring-preview",
+                ),
+            ] {
+                match coll {
+                    "prefix-suffix" | "prefix-suffix-ci-di" | "substring" | "substring-ci-di"
+                        if !server_is_9 =>
+                    {
+                        continue
+                    }
+                    "prefix-suffix-preview" | "substring-preview" if server_is_9 => continue,
+                    _ => (),
+                }
+                let enc_fields = load_testdata(path).unwrap();
+                db.collection::<Document>(coll)
+                    .drop()
+                    .encrypted_fields(enc_fields.clone())
+                    .await
+                    .unwrap();
+                db.create_collection(coll)
+                    .encrypted_fields(enc_fields)
+                    .write_concern(WriteConcern::majority())
+                    .await
+                    .unwrap();
+            }
 
-    // Case 2: can find a document by suffix
-    let (encrypted_client, client_encryption, key1_id) =
-        text_indexes_explicit_encryption_setup().await;
+            let key1_doc = load_testdata("data/keys/key1-document.json").unwrap();
+            let key1_id = match key1_doc.get("_id").unwrap() {
+                Bson::Binary(b) => b.clone(),
+                other => panic!("expected binary, got {other}"),
+            };
 
-    let suffix = client_encryption
-        .encrypt("baz", key1_id, Algorithm::TextPreview)
-        .query_type(suffix_query_type)
-        .contention_factor(0)
-        .text_options(text_suffix_options.clone())
-        .await
-        .unwrap();
+            let keyvault = util_client.database("keyvault");
+            let datakeys = keyvault.collection("datakeys");
+            datakeys.drop().await.unwrap();
+            keyvault.create_collection("datakeys").await.unwrap();
+            datakeys
+                .insert_one(key1_doc)
+                .write_concern(WriteConcern::majority())
+                .await
+                .unwrap();
 
-    let actual = prefix_suffix_coll(&encrypted_client)
-        .find_one(suffix_filter(suffix))
-        .projection(projection.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(actual, expected);
+            let key_vault_client = Client::for_test().await;
+            let client_encryption = ClientEncryption::builder(
+                key_vault_client.into_client(),
+                datakeys.namespace(),
+                [LOCAL_KMS.clone()],
+            )
+            .build()
+            .unwrap();
 
-    // Case 3: assert no document found by prefix
-    let (encrypted_client, client_encryption, key1_id) =
-        text_indexes_explicit_encryption_setup().await;
+            let explicit_encrypted_client = Client::encrypted_builder(
+                get_client_options().await.clone(),
+                datakeys.namespace(),
+                [LOCAL_KMS.clone()],
+            )
+            .unwrap()
+            .extra_options(EXTRA_OPTIONS.clone())
+            .bypass_query_analysis(true)
+            .build()
+            .await
+            .unwrap();
 
-    let prefix = client_encryption
-        .encrypt("baz", key1_id, Algorithm::TextPreview)
-        .query_type(prefix_query_type)
-        .contention_factor(0)
-        .text_options(text_prefix_options.clone())
-        .await
-        .unwrap();
+            let auto_encrypted_client = Client::encrypted_builder(
+                get_client_options().await.clone(),
+                datakeys.namespace(),
+                [LOCAL_KMS.clone()],
+            )
+            .unwrap()
+            .extra_options(EXTRA_OPTIONS.clone())
+            .build()
+            .await
+            .unwrap();
 
-    let actual = prefix_suffix_coll(&encrypted_client)
-        .find_one(prefix_filter(prefix))
-        .projection(projection.clone())
-        .await
-        .unwrap();
-    assert!(actual.is_none(), "{actual:?}");
+            let string_options = StringOptions::builder()
+                .case_sensitive(true)
+                .diacritic_sensitive(true)
+                .prefix(
+                    PrefixOptions::builder()
+                        .max_query_length(10)
+                        .min_query_length(2)
+                        .build(),
+                )
+                .suffix(
+                    SuffixOptions::builder()
+                        .max_query_length(10)
+                        .min_query_length(2)
+                        .build(),
+                )
+                .build();
+            let encrypted_foobarbaz = client_encryption
+                .encrypt("foobarbaz", key1_id.clone(), Algorithm::String)
+                .contention_factor(0)
+                .string_options(string_options)
+                .await
+                .unwrap();
 
-    // Case 4: assert no document found by suffix
-    let (encrypted_client, client_encryption, key1_id) =
-        text_indexes_explicit_encryption_setup().await;
+            let prefix_suffix_coll_name = if server_is_9 {
+                "prefix-suffix"
+            } else {
+                "prefix-suffix-preview"
+            };
+            explicit_encrypted_client
+                .database("db")
+                .collection(prefix_suffix_coll_name)
+                .insert_one(doc! { "_id": 0, "encryptedText": encrypted_foobarbaz })
+                .write_concern(WriteConcern::majority())
+                .await
+                .unwrap();
 
-    let suffix = client_encryption
-        .encrypt("foo", key1_id, Algorithm::TextPreview)
-        .query_type(suffix_query_type)
-        .contention_factor(0)
-        .text_options(text_suffix_options)
-        .await
-        .unwrap();
+            let string_options = StringOptions::builder()
+                .case_sensitive(true)
+                .diacritic_sensitive(true)
+                .substring(
+                    SubstringOptions::builder()
+                        .max_string_length(10)
+                        .max_query_length(6)
+                        .min_query_length(2)
+                        .build(),
+                )
+                .build();
+            let encrypted_foobarbaz = client_encryption
+                .encrypt("foobarbaz", key1_id.clone(), Algorithm::String)
+                .contention_factor(0)
+                .string_options(string_options)
+                .await
+                .unwrap();
 
-    let actual = prefix_suffix_coll(&encrypted_client)
-        .find_one(suffix_filter(suffix))
-        .projection(projection.clone())
-        .await
-        .unwrap();
-    assert!(actual.is_none(), "{actual:?}");
+            let substring_coll_name = if server_is_9 {
+                "substring"
+            } else {
+                "substring-preview"
+            };
+            explicit_encrypted_client
+                .database("db")
+                .collection(substring_coll_name)
+                .insert_one(doc! { "_id": 0 , "encryptedText": encrypted_foobarbaz })
+                .write_concern(WriteConcern::majority())
+                .await
+                .unwrap();
 
-    // Case 5: can find a document by substring
-    let (encrypted_client, client_encryption, key1_id) =
-        text_indexes_explicit_encryption_setup().await;
+            Self {
+                explicit_encrypted_client,
+                auto_encrypted_client,
+                client_encryption,
+                key1_id,
+            }
+        }
+    }
 
-    let substring = client_encryption
-        .encrypt("bar", key1_id, Algorithm::TextPreview)
-        .query_type(substring_query_type)
-        .contention_factor(0)
-        .text_options(text_substring_options.clone())
-        .await
-        .unwrap();
+    #[tokio::test]
+    async fn find_prefix_suffix() {
+        server_check!("find by prefix/suffix");
 
-    let actual = substring_coll(&encrypted_client)
-        .find_one(substring_filter(substring))
-        .projection(projection.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(actual, expected);
+        enum QueryKind {
+            Prefix,
+            Suffix,
+        }
 
-    // Case 6: assert no document found by substring
-    let (encrypted_client, client_encryption, key1_id) =
-        text_indexes_explicit_encryption_setup().await;
+        let string_prefix_options = StringOptions::builder()
+            .case_sensitive(true)
+            .diacritic_sensitive(true)
+            .prefix(
+                PrefixOptions::builder()
+                    .max_query_length(10)
+                    .min_query_length(2)
+                    .build(),
+            )
+            .build();
+        let string_suffix_options = StringOptions::builder()
+            .case_sensitive(true)
+            .diacritic_sensitive(true)
+            .suffix(
+                SuffixOptions::builder()
+                    .max_query_length(10)
+                    .min_query_length(2)
+                    .build(),
+            )
+            .build();
 
-    let substring = client_encryption
-        .encrypt("qux", key1_id, Algorithm::TextPreview)
-        .query_type(substring_query_type)
-        .contention_factor(0)
-        .text_options(text_substring_options)
-        .await
-        .unwrap();
+        for (query, query_kind, expected) in [
+            // Case 1: can find a document by prefix
+            ("foo", QueryKind::Prefix, Some("foobarbaz")),
+            // Case 2: can find a document by suffix
+            ("baz", QueryKind::Suffix, Some("foobarbaz")),
+            // Case 3: assert no document found by prefix
+            ("baz", QueryKind::Prefix, None),
+            // Case 4: assert no document found by suffix
+            ("foo", QueryKind::Suffix, None),
+        ] {
+            let expected = expected.map(|s| doc! { "_id": 0, "encryptedText": s });
+            let (query_type, string_options, filter): (_, _, fn(Binary) -> Document) =
+                match query_kind {
+                    QueryKind::Prefix => (
+                        PREFIX_QUERY_TYPE,
+                        string_prefix_options.clone(),
+                        prefix_filter,
+                    ),
+                    QueryKind::Suffix => (
+                        SUFFIX_QUERY_TYPE,
+                        string_suffix_options.clone(),
+                        suffix_filter,
+                    ),
+                };
 
-    let actual = substring_coll(&encrypted_client)
-        .find_one(substring_filter(substring))
-        .projection(projection)
-        .await
-        .unwrap();
-    assert!(actual.is_none(), "{actual:?}");
+            let Setup {
+                explicit_encrypted_client,
+                client_encryption,
+                key1_id,
+                ..
+            } = Setup::new().await;
+
+            let encrypted_query = client_encryption
+                .encrypt(query, key1_id, Algorithm::String)
+                .query_type(query_type)
+                .contention_factor(0)
+                .string_options(string_options.clone())
+                .await
+                .unwrap();
+
+            let actual = explicit_encrypted_client
+                .database("db")
+                .collection::<Document>("prefix-suffix")
+                .find_one(filter(encrypted_query))
+                .projection(doc! { "__safeContent__": 0 })
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn find_substring() {
+        server_check!("find by substring");
+        let string_substring_options = StringOptions::builder()
+            .case_sensitive(true)
+            .diacritic_sensitive(true)
+            .substring(
+                SubstringOptions::builder()
+                    .max_string_length(10)
+                    .max_query_length(6)
+                    .min_query_length(2)
+                    .build(),
+            )
+            .build();
+
+        for (query, expected) in [
+            // Case 5: can find a document by substring
+            ("bar", Some("foobarbaz")),
+            // Case 6: assert no document found by substring
+            ("qux", None),
+        ] {
+            let expected = expected.map(|s| doc! { "_id": 0, "encryptedText": s });
+            let Setup {
+                explicit_encrypted_client,
+                client_encryption,
+                key1_id,
+                ..
+            } = Setup::new().await;
+
+            let substring = client_encryption
+                .encrypt(query, key1_id, Algorithm::String)
+                .query_type(SUBSTRING_QUERY_TYPE)
+                .contention_factor(0)
+                .string_options(string_substring_options.clone())
+                .await
+                .unwrap();
+
+            let actual = explicit_encrypted_client
+                .database("db")
+                .collection::<Document>("substring")
+                .find_one(substring_filter(substring))
+                .projection(doc! { "__safeContent__": 0 })
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     // Case 7: assert contentionFactor is required
-    let (_, client_encryption, key1_id) = text_indexes_explicit_encryption_setup().await;
-    let error = client_encryption
-        .encrypt("foo", key1_id, Algorithm::TextPreview)
-        .query_type(prefix_query_type)
-        .text_options(text_prefix_options)
-        .await
-        .unwrap_err();
-    let message = error.message().unwrap();
-    assert!(message.contains("contention factor is required for textPreview algorithm"));
-}
+    #[tokio::test]
+    async fn contention_factor_required() {
+        server_check!("assert contentionFactor is required");
 
-#[cfg(feature = "text-indexes-unstable")]
-async fn text_indexes_explicit_encryption_setup() -> (Client, ClientEncryption, Binary) {
-    use crate::client_encryption::{PrefixOptions, SubstringOptions, SuffixOptions, TextOptions};
+        let Setup {
+            client_encryption,
+            key1_id,
+            ..
+        } = Setup::new().await;
+        let error = client_encryption
+            .encrypt("foo", key1_id, Algorithm::String)
+            .query_type(PREFIX_QUERY_TYPE)
+            .string_options(
+                StringOptions::builder()
+                    .case_sensitive(true)
+                    .diacritic_sensitive(true)
+                    .prefix(
+                        PrefixOptions::builder()
+                            .max_query_length(10)
+                            .min_query_length(2)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap_err();
+        let message = error.message().unwrap();
+        assert!(
+            message.contains("contention factor is required for string algorithm"),
+            "{:?}",
+            message
+        );
+    }
 
-    let util_client = Client::for_test().await;
-    let db = util_client.database("db");
+    #[tokio::test]
+    async fn insensitive_prefix_suffix() {
+        server_check!("insensitive prefix/suffix");
 
-    let ps_encrypted_fields = load_testdata("data/encryptedFields-prefix-suffix.json").unwrap();
-    db.collection::<Document>("prefix-suffix")
-        .drop()
-        .encrypted_fields(ps_encrypted_fields.clone())
-        .await
-        .unwrap();
-    db.create_collection("prefix-suffix")
-        .encrypted_fields(ps_encrypted_fields)
-        .write_concern(WriteConcern::majority())
-        .await
-        .unwrap();
+        let insensitive_prefix_options = StringOptions::builder()
+            .case_sensitive(false)
+            .diacritic_sensitive(false)
+            .prefix(
+                PrefixOptions::builder()
+                    .max_query_length(10)
+                    .min_query_length(2)
+                    .build(),
+            )
+            .build();
+        let insensitive_suffix_options = StringOptions::builder()
+            .case_sensitive(false)
+            .diacritic_sensitive(false)
+            .suffix(
+                SuffixOptions::builder()
+                    .max_query_length(10)
+                    .min_query_length(2)
+                    .build(),
+            )
+            .build();
 
-    let substring_encrypted_fields = load_testdata("data/encryptedFields-substring.json").unwrap();
-    db.collection::<Document>("substring")
-        .drop()
-        .encrypted_fields(substring_encrypted_fields.clone())
-        .await
-        .unwrap();
-    db.create_collection("substring")
-        .encrypted_fields(substring_encrypted_fields)
-        .write_concern(WriteConcern::majority())
-        .await
-        .unwrap();
+        for (text, prefix, suffix) in [
+            // Case 8: can find an auto-encrypted case indexed document by prefix and suffix
+            ("BingQiLin", "bing", "lin"),
+            // Case 9: can find an auto-encrypted diacritic-insensitively indexed document by
+            // prefix and suffix
+            ("cafébarbäz", "cafe", "baz"),
+        ] {
+            let Setup {
+                explicit_encrypted_client,
+                auto_encrypted_client,
+                client_encryption,
+                key1_id,
+                ..
+            } = Setup::new().await;
 
-    let key1_doc = load_testdata("data/keys/key1-document.json").unwrap();
-    let key1_id = match key1_doc.get("_id").unwrap() {
-        Bson::Binary(b) => b.clone(),
-        other => panic!("expected binary, got {other}"),
-    };
+            let id = auto_encrypted_client
+                .database("db")
+                .collection::<Document>("prefix-suffix-ci-di")
+                .insert_one(doc! { "encryptedText": text })
+                .write_concern(WriteConcern::majority())
+                .await
+                .unwrap()
+                .inserted_id;
 
-    let keyvault = util_client.database("keyvault");
-    let datakeys = keyvault.collection("datakeys");
-    datakeys.drop().await.unwrap();
-    keyvault.create_collection("datakeys").await.unwrap();
-    datakeys
-        .insert_one(key1_doc)
-        .write_concern(WriteConcern::majority())
-        .await
-        .unwrap();
+            let encrypted_pre = client_encryption
+                .encrypt(prefix, key1_id.clone(), Algorithm::String)
+                .query_type(PREFIX_QUERY_TYPE)
+                .contention_factor(0)
+                .string_options(insensitive_prefix_options.clone())
+                .await
+                .unwrap();
 
-    let key_vault_client = Client::for_test().await;
-    let client_encryption = ClientEncryption::builder(
-        key_vault_client.into_client(),
-        datakeys.namespace(),
-        [LOCAL_KMS.clone()],
-    )
-    .build()
-    .unwrap();
+            let coll = explicit_encrypted_client
+                .database("db")
+                .collection::<Document>("prefix-suffix-ci-di");
 
-    let encrypted_client = Client::encrypted_builder(
-        get_client_options().await.clone(),
-        datakeys.namespace(),
-        [LOCAL_KMS.clone()],
-    )
-    .unwrap()
-    .bypass_query_analysis(true)
-    .build()
-    .await
-    .unwrap();
+            let found = coll
+                .find_one(prefix_filter(encrypted_pre))
+                .projection(doc! { "__safeContent__": 0 })
+                .await
+                .unwrap();
+            assert_eq!(
+                Some(doc! { "_id": id.clone(), "encryptedText": text }),
+                found
+            );
 
-    let text_options = TextOptions::builder()
-        .case_sensitive(true)
-        .diacritic_sensitive(true)
-        .prefix(
-            PrefixOptions::builder()
-                .max_query_length(10)
-                .min_query_length(2)
-                .build(),
-        )
-        .suffix(
-            SuffixOptions::builder()
-                .max_query_length(10)
-                .min_query_length(2)
-                .build(),
-        )
-        .build();
-    let encrypted_foobarbaz = client_encryption
-        .encrypt("foobarbaz", key1_id.clone(), Algorithm::TextPreview)
-        .contention_factor(0)
-        .text_options(text_options)
-        .await
-        .unwrap();
+            let encrypted_suf = client_encryption
+                .encrypt(suffix, key1_id.clone(), Algorithm::String)
+                .query_type(SUFFIX_QUERY_TYPE)
+                .contention_factor(0)
+                .string_options(insensitive_suffix_options.clone())
+                .await
+                .unwrap();
 
-    encrypted_client
-        .database("db")
-        .collection("prefix-suffix")
-        .insert_one(doc! { "_id": 0, "encryptedText": encrypted_foobarbaz })
-        .write_concern(WriteConcern::majority())
-        .await
-        .unwrap();
+            let found = coll
+                .find_one(suffix_filter(encrypted_suf))
+                .projection(doc! { "__safeContent__": 0 })
+                .await
+                .unwrap();
+            assert_eq!(Some(doc! { "_id": id, "encryptedText": text }), found);
+        }
+    }
 
-    let text_options = TextOptions::builder()
-        .case_sensitive(true)
-        .diacritic_sensitive(true)
-        .substring(
-            SubstringOptions::builder()
-                .max_string_length(10)
-                .max_query_length(10)
-                .min_query_length(2)
-                .build(),
-        )
-        .build();
-    let encrypted_foobarbaz = client_encryption
-        .encrypt("foobarbaz", key1_id.clone(), Algorithm::TextPreview)
-        .contention_factor(0)
-        .text_options(text_options)
-        .await
-        .unwrap();
+    #[tokio::test]
+    async fn insensitive_substring() {
+        server_check!("insensitive substring");
 
-    encrypted_client
-        .database("db")
-        .collection("substring")
-        .insert_one(doc! { "_id": 0 , "encryptedText": encrypted_foobarbaz })
-        .write_concern(WriteConcern::majority())
-        .await
-        .unwrap();
+        let insensitive_substring_options = StringOptions::builder()
+            .case_sensitive(false)
+            .diacritic_sensitive(false)
+            .substring(
+                SubstringOptions::builder()
+                    .max_string_length(10)
+                    .max_query_length(6)
+                    .min_query_length(2)
+                    .build(),
+            )
+            .build();
 
-    (encrypted_client, client_encryption, key1_id)
+        for (text, substring) in [
+            // Case 10: can find an auto-encrypted case-insensitively indexed document by substring
+            ("FooBarBaz", "bar"),
+            // Case 11: can find an auto-encrypted diacritic-insensitively indexed document by
+            // substring
+            ("foocafébaz", "cafe"),
+        ] {
+            let Setup {
+                explicit_encrypted_client,
+                auto_encrypted_client,
+                client_encryption,
+                key1_id,
+                ..
+            } = Setup::new().await;
+
+            let id = auto_encrypted_client
+                .database("db")
+                .collection::<Document>("substring-ci-di")
+                .insert_one(doc! { "encryptedText": text })
+                .write_concern(WriteConcern::majority())
+                .await
+                .unwrap()
+                .inserted_id;
+
+            let encrypted_sub = client_encryption
+                .encrypt(substring, key1_id.clone(), Algorithm::String)
+                .query_type(SUBSTRING_QUERY_TYPE)
+                .contention_factor(0)
+                .string_options(insensitive_substring_options.clone())
+                .await
+                .unwrap();
+
+            let coll = explicit_encrypted_client
+                .database("db")
+                .collection::<Document>("substring-ci-di");
+
+            let found = coll
+                .find_one(substring_filter(encrypted_sub))
+                .projection(doc! { "__safeContent__": 0 })
+                .await
+                .unwrap();
+            assert_eq!(
+                Some(doc! { "_id": id.clone(), "encryptedText": text }),
+                found
+            );
+        }
+    }
 }

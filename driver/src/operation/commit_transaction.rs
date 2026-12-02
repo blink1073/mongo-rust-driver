@@ -1,16 +1,17 @@
 use std::time::Duration;
 
-use crate::{bson::rawdoc, Client};
-
 use crate::{
+    bson::rawdoc,
     bson_compat::{cstr, CStr},
+    client::Retry,
     cmap::{Command, RawCommandResponse, StreamDescription},
     error::Result,
-    operation::{append_options_to_raw_document, OperationWithDefaults, Retryability},
-    options::{Acknowledgment, TransactionOptions, WriteConcern},
+    operation::{append_options_to_raw_document, Base, BaseOperation, OperationImpl, Retryability},
+    options::{Acknowledgment, ClientOptions, TransactionOptions, WriteConcern},
+    Client,
 };
 
-use super::{ExecutionContext, WriteConcernOnlyBody};
+use super::ResponseContext;
 
 pub(crate) struct CommitTransaction {
     options: Option<TransactionOptions>,
@@ -26,7 +27,7 @@ impl CommitTransaction {
     }
 }
 
-impl OperationWithDefaults for CommitTransaction {
+impl BaseOperation for CommitTransaction {
     type O = ();
 
     const NAME: &'static CStr = cstr!("commitTransaction");
@@ -44,10 +45,9 @@ impl OperationWithDefaults for CommitTransaction {
     fn handle_response<'a>(
         &'a self,
         response: &RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        let response: WriteConcernOnlyBody = response.body()?;
-        response.validate()
+        response.validate_single_write()
     }
 
     fn write_concern(&self) -> super::Feature<&WriteConcern> {
@@ -57,31 +57,32 @@ impl OperationWithDefaults for CommitTransaction {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
+    fn retryability(&self, _options: &ClientOptions) -> Retryability {
+        // commitTransaction is retryable regardless of the value of retryWrites
         Retryability::Write
     }
 
     // Updates the write concern to use w: majority and a w_timeout of 10000 if w_timeout is not
     // already set. The write concern on a commitTransaction command should be updated if a
     // commit is being retried internally or by the user.
-    fn update_for_retry(&mut self) {
-        let options = self
-            .options
-            .get_or_insert_with(|| TransactionOptions::builder().build());
-        match &mut options.write_concern {
-            Some(write_concern) => {
-                write_concern.w = Some(Acknowledgment::Majority);
-                if write_concern.w_timeout.is_none() {
-                    write_concern.w_timeout = Some(Duration::from_millis(10000));
+    fn update_for_retry(&mut self, retry: Option<&Retry>) {
+        if !retry.map(|retry| retry.overloaded).unwrap_or(false) {
+            let options = self.options.get_or_insert_default();
+            match &mut options.write_concern {
+                Some(write_concern) => {
+                    write_concern.w = Some(Acknowledgment::Majority);
+                    if write_concern.w_timeout.is_none() {
+                        write_concern.w_timeout = Some(Duration::from_millis(10000));
+                    }
                 }
-            }
-            None => {
-                options.write_concern = Some(
-                    WriteConcern::builder()
-                        .w(Acknowledgment::Majority)
-                        .w_timeout(Duration::from_millis(10000))
-                        .build(),
-                );
+                None => {
+                    options.write_concern = Some(
+                        WriteConcern::builder()
+                            .w(Acknowledgment::Majority)
+                            .w_timeout(Duration::from_millis(10000))
+                            .build(),
+                    );
+                }
             }
         }
     }
@@ -90,8 +91,16 @@ impl OperationWithDefaults for CommitTransaction {
         super::OperationTarget::admin(&self.target)
     }
 
+    fn is_after_cluster_time_write(&self) -> bool {
+        false
+    }
+
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for CommitTransaction {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

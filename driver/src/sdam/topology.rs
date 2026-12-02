@@ -5,11 +5,6 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    bson::oid::ObjectId,
-    cmap::establish::handshake::ClientMetadata,
-    error::SYSTEM_OVERLOADED_ERROR,
-};
 use futures_util::{
     stream::{FuturesUnordered, StreamExt},
     FutureExt,
@@ -18,16 +13,18 @@ use tokio::sync::{
     mpsc::{self, UnboundedReceiver, UnboundedSender},
     watch::{self, Ref},
 };
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
+    bson::oid::ObjectId,
     client::options::{ClientOptions, ServerAddress},
     cmap::{
         conn::{pooled::PooledConnection, ConnectionGeneration},
-        establish::{ConnectionEstablisher, EstablisherOptions},
+        establish::{handshake::ClientMetadata, ConnectionEstablisher, EstablisherOptions},
         Command,
         PoolGeneration,
     },
-    error::{load_balanced_mode_mismatch, Error, Result},
+    error::{load_balanced_mode_mismatch, Error, Redact, Result, SYSTEM_OVERLOADED_ERROR},
     event::sdam::{
         SdamEvent,
         ServerClosedEvent,
@@ -67,7 +64,23 @@ pub(crate) struct Topology {
     watcher: TopologyWatcher,
     updater: TopologyUpdater,
     pub(crate) metadata: Arc<std::sync::RwLock<ClientMetadata>>,
+    shutdown: TopologyShutdown,
     _worker_handle: WorkerHandle,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TopologyShutdown {
+    pub(crate) token: CancellationToken,
+    pub(crate) tasks: TaskTracker,
+}
+
+impl TopologyShutdown {
+    pub(crate) fn new() -> Self {
+        Self {
+            token: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+        }
+    }
 }
 
 impl Topology {
@@ -115,6 +128,8 @@ impl Topology {
         let spec = TopologySpec::try_from(options)?;
         let connection_establisher = ConnectionEstablisher::new(EstablisherOptions::from(&spec))?;
 
+        let shutdown = TopologyShutdown::new();
+
         let worker = TopologyWorker {
             id,
             topology_description: description,
@@ -127,6 +142,7 @@ impl Topology {
             handle_listener,
             event_emitter,
             connection_establisher,
+            shutdown: shutdown.clone(),
         };
 
         worker.start();
@@ -137,6 +153,7 @@ impl Topology {
             watcher,
             updater,
             metadata: spec.metadata,
+            shutdown,
             _worker_handle: worker_handle,
         })
     }
@@ -149,9 +166,14 @@ impl Topology {
         &self.watcher
     }
 
-    #[cfg(any(feature = "tracing-unstable", test))]
     pub(crate) fn latest(&self) -> Ref<'_, TopologyState> {
         self.watcher.peek_latest()
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.shutdown.token.cancel();
+        self.shutdown.tasks.close();
+        self.shutdown.tasks.wait().await;
     }
 }
 
@@ -207,7 +229,6 @@ pub(crate) enum UpdateMessage {
 
 #[derive(Debug, Clone)]
 pub(crate) enum BroadcastMessage {
-    Shutdown,
     FillPool,
     #[cfg(test)]
     SyncWorkers,
@@ -243,6 +264,7 @@ struct TopologyWorker {
     // the following fields stored here for creating new server monitors
     topology_watcher: TopologyWatcher,
     topology_updater: TopologyUpdater,
+    shutdown: TopologyShutdown,
 }
 
 impl TopologyWorker {
@@ -277,6 +299,7 @@ impl TopologyWorker {
                 self.topology_updater.clone(),
                 self.topology_watcher.clone(),
                 self.options.clone(),
+                self.shutdown.clone(),
             );
         }
 
@@ -285,15 +308,15 @@ impl TopologyWorker {
     }
 
     fn start(mut self) {
-        runtime::spawn(async move {
+        runtime::spawn(self.shutdown.tasks.clone().track_future(async move {
             self.initialize().await;
-            let mut shutdown_ack = None;
 
             loop {
                 tokio::select! {
+                    _ = self.shutdown.token.cancelled() => break,
                     Some(update) = self.update_receiver.recv() => {
                         let (update, ack) = update.into_parts();
-                        let mut ack = Some(ack);
+                        let ack = Some(ack);
                         let changed = match update {
                             UpdateMessage::AdvanceClusterTime(to) => {
                                 self.advance_cluster_time(to);
@@ -320,10 +343,6 @@ impl TopologyWorker {
                                     .map(|v| v.pool.broadcast(msg.clone()))
                                     .collect();
                                 let _: Vec<_> = rxen.collect().await;
-                                if matches!(msg, BroadcastMessage::Shutdown) {
-                                    shutdown_ack = ack.take();
-                                    break
-                                }
                                 false
                             }
                         };
@@ -339,6 +358,28 @@ impl TopologyWorker {
 
             // indicate to the topology watchers that the topology is no longer alive
             drop(self.publisher);
+
+            // Drop the update receiver so monitors' topology_updater.update() calls fail
+            // immediately instead of waiting for acknowledgment from this (now-exited) loop.
+            // Without this, close_monitor().await deadlocks: we wait for the monitor to exit, but
+            // the monitor waits for us to acknowledge its update.
+            drop(self.update_receiver);
+
+            #[cfg(test)]
+            if let Some(dur) = self
+                .options
+                .test_options
+                .as_ref()
+                .and_then(|to| to.topology_worker_shutdown_delay)
+            {
+                // In tests, sleep briefly to give any in-flight monitor hello responses a chance to
+                // complete and call topology_updater.update(). This widens the race window to
+                // verify the deadlock fix (dropping update_receiver before closing monitors). Sleep
+                // longer than heartbeat_freq (maxAwaitTimeMS) to ensure the monitor completes a
+                // hello and calls topology_updater.update() during this window. Without the fix
+                // above, this would deadlock.
+                tokio::time::sleep(dur).await;
+            }
 
             // Close all the monitors.
             let mut close_futures = FuturesUnordered::new();
@@ -380,11 +421,7 @@ impl TopologyWorker {
                     }))
                     .await;
             }
-
-            if let Some(ack) = shutdown_ack {
-                ack.acknowledge(true);
-            }
-        });
+        }));
     }
 
     /// Publish the current TopologyDescription and map of Servers.
@@ -479,7 +516,8 @@ impl TopologyWorker {
                 let removed_server = self.servers.remove(address);
                 debug_assert!(
                     removed_server.is_some(),
-                    "tried to remove non-existent address from topology: {address}"
+                    "tried to remove non-existent address from topology: {}",
+                    Redact(address)
                 );
 
                 self.emit_event(|| {
@@ -516,7 +554,8 @@ impl TopologyWorker {
                 if self.servers.contains_key(address) {
                     debug_assert!(
                         false,
-                        "adding address that already exists in topology: {address}"
+                        "adding address that already exists in topology: {}",
+                        Redact(address)
                     );
                     continue;
                 }
@@ -535,6 +574,7 @@ impl TopologyWorker {
                     self.options.clone(),
                     self.connection_establisher.clone(),
                     self.topology_updater.clone(),
+                    self.shutdown.clone(),
                     #[cfg(feature = "tracing-unstable")]
                     self.id,
                 );
@@ -556,6 +596,7 @@ impl TopologyWorker {
                         monitor_request_receiver,
                         self.options.clone(),
                         self.connection_establisher.clone(),
+                        self.shutdown.clone(),
                     );
                 }
 
@@ -801,11 +842,6 @@ impl TopologyUpdater {
     /// This will start server monitors for the newly added servers.
     pub(crate) async fn sync_hosts(&self, hosts: HashSet<ServerAddress>) {
         self.send_message(UpdateMessage::SyncHosts(hosts)).await;
-    }
-
-    pub(crate) async fn shutdown(&self) {
-        self.send_message(UpdateMessage::Broadcast(BroadcastMessage::Shutdown))
-            .await;
     }
 
     pub(crate) async fn fill_pool(&self) {

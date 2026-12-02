@@ -232,7 +232,14 @@ impl OwnedBsonValue {
             return Err(Error::internal("no element in wrapper document"));
         };
         let elem = elem?;
-        let value_bytes = elem.value_bytes().to_vec();
+        // Element layout in the wrapper document: 4-byte doc length prefix,
+        // 1-byte element type, cstring key, then the value bytes.  (The old
+        // abr-egn bson fork exposed this as RawElement::value_bytes; current
+        // bson-rust does not, so slice the value out of the document bytes.)
+        let bytes = doc.as_bytes();
+        let value_start = 4 + 1 + elem.key().len() + 1;
+        // The document's trailing NUL terminator is not part of the value.
+        let value_bytes = bytes[value_start..bytes.len() - 1].to_vec();
         let boxed = value_bytes.into_boxed_slice();
         let len = boxed.len();
         let ptr = Box::into_raw(boxed) as *const u8;
@@ -619,6 +626,11 @@ impl BsonArray {
 unsafe fn doc_from_ptr<'a>(ptr: *const u8) -> &'a RawDocument {
     let len_slice = std::slice::from_raw_parts(ptr, 4);
     let len = i32::from_le_bytes(len_slice.try_into().unwrap());
+    // Reject a lying prefix before constructing the oversized slice:
+    // negative (or below-minimum) lengths are invalid (PYTHON-6301).
+    if len < 5 {
+        panic!("invalid document length prefix: {len}");
+    }
     let doc_slice = std::slice::from_raw_parts(ptr, len as usize);
     RawDocument::from_bytes(doc_slice).unwrap()
 }

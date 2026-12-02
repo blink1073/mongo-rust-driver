@@ -30,7 +30,7 @@ pub type FindCallback =
     extern "C" fn(userdata: *mut c_void, result: *const CursorResult, error: *const Error);
 
 /// Find documents matching a filter.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_find(
     client: *mut MongoClient,
     ctx: *const OperationContext,

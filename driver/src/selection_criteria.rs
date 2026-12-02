@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt::Display, sync::Arc, time::Duration};
 
 use derive_where::derive_where;
 use serde::{de::Error as SerdeError, Deserialize, Deserializer, Serialize};
@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Describes which servers are suitable for a given operation.
-#[derive(Clone, derive_more::Display)]
+#[derive(Clone)]
 #[derive_where(Debug)]
 #[non_exhaustive]
 pub enum SelectionCriteria {
@@ -21,13 +21,23 @@ pub enum SelectionCriteria {
     /// staleness, and server tags.
     ///
     /// See the documentation [here](https://www.mongodb.com/docs/manual/core/read-preference/) for more details.
-    #[display("ReadPreference {_0}")]
     ReadPreference(ReadPreference),
 
     /// A predicate used to filter servers that are considered suitable. A `server` will be
     /// considered suitable by a `predicate` if `predicate(server)` returns true.
-    #[display("Custom predicate")]
     Predicate(#[derive_where(skip)] Predicate),
+}
+
+impl Display for SelectionCriteria {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadPreference(read_preference) => {
+                f.write_str("ReadPreference ")?;
+                Display::fmt(&read_preference, f)
+            }
+            Self::Predicate(_) => f.write_str("Custom predicate"),
+        }
+    }
 }
 
 impl PartialEq for SelectionCriteria {
@@ -48,7 +58,7 @@ impl From<ReadPreference> for SelectionCriteria {
 impl SelectionCriteria {
     pub(crate) fn as_read_pref(&self) -> Option<&ReadPreference> {
         match self {
-            Self::ReadPreference(ref read_pref) => Some(read_pref),
+            Self::ReadPreference(read_pref) => Some(read_pref),
             Self::Predicate(..) => None,
         }
     }
@@ -240,9 +250,9 @@ pub struct ReadPreferenceOptions {
     )]
     pub max_staleness: Option<Duration>,
 
-    /// Specifies hedging behavior for reads. These options only apply to sharded clusters on
-    /// servers that are at least version 4.4. Note that hedged reads are automatically enabled for
-    /// read preference mode "nearest" on server versions less than 8.0.
+    /// Specifies hedging behavior for reads. These options only apply to sharded clusters. Note
+    /// that hedged reads are automatically enabled for read preference mode "nearest" on
+    /// server versions less than 8.0.
     ///
     /// See the [MongoDB docs](https://www.mongodb.com/docs/manual/core/read-preference-hedge-option/) for more details.
     #[deprecated(
@@ -280,6 +290,43 @@ pub struct HedgedReadOptions {
 }
 
 impl ReadPreference {
+    /// Creates a `ReadPreference::Primary`. Reads will only be routed to the primary.
+    pub fn primary() -> Self {
+        Self::Primary
+    }
+
+    /// Creates a `ReadPreference::Secondary` with the given options. Reads will only be routed to a
+    /// secondary.
+    pub fn secondary(options: impl Into<Option<ReadPreferenceOptions>>) -> Self {
+        Self::Secondary {
+            options: options.into(),
+        }
+    }
+
+    /// Creates a `ReadPreference::PrimaryPreferred` with the given options. Reads will be routed to
+    /// the primary if it's available, and fall back to the secondaries if not.
+    pub fn primary_preferred(options: impl Into<Option<ReadPreferenceOptions>>) -> Self {
+        Self::PrimaryPreferred {
+            options: options.into(),
+        }
+    }
+
+    /// Creates a `ReadPreference::SecondaryPreferred` with the given options. Reads will be routed
+    /// to a secondary if one is available, and fall back to the primary if not.
+    pub fn secondary_preferred(options: impl Into<Option<ReadPreferenceOptions>>) -> Self {
+        Self::SecondaryPreferred {
+            options: options.into(),
+        }
+    }
+
+    /// Creates a `ReadPreference::Nearest` with the given options. Reads will be routed to the node
+    /// with the least network latency regardless of whether it's the primary or a secondary.
+    pub fn nearest(options: impl Into<Option<ReadPreferenceOptions>>) -> Self {
+        Self::Nearest {
+            options: options.into(),
+        }
+    }
+
     pub(crate) fn mode(&self) -> &'static str {
         match self {
             Self::Primary => "primary",
@@ -356,6 +403,8 @@ pub type TagSet = HashMap<String, String>;
 
 #[cfg(test)]
 mod test {
+    use std::time::Duration;
+
     use super::{HedgedReadOptions, ReadPreference, ReadPreferenceOptions};
     use crate::bson::doc;
 
@@ -374,6 +423,38 @@ mod test {
         assert_eq!(
             doc,
             doc! { "mode": "secondary", "hedge": { "enabled": true } }
+        );
+    }
+
+    #[test]
+    fn constructors() {
+        assert_eq!(ReadPreference::primary(), ReadPreference::Primary);
+
+        assert_eq!(
+            ReadPreference::secondary(None),
+            ReadPreference::Secondary { options: None }
+        );
+        assert_eq!(
+            ReadPreference::primary_preferred(None),
+            ReadPreference::PrimaryPreferred { options: None }
+        );
+        assert_eq!(
+            ReadPreference::secondary_preferred(None),
+            ReadPreference::SecondaryPreferred { options: None }
+        );
+        assert_eq!(
+            ReadPreference::nearest(None),
+            ReadPreference::Nearest { options: None }
+        );
+
+        let options = ReadPreferenceOptions::builder()
+            .max_staleness(Duration::from_secs(120))
+            .build();
+        assert_eq!(
+            ReadPreference::nearest(options.clone()),
+            ReadPreference::Nearest {
+                options: Some(options)
+            }
         );
     }
 }

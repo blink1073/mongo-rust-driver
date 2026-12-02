@@ -1,8 +1,14 @@
 use std::time::Duration;
 
 #[cfg(feature = "dns-resolver")]
-use crate::error::ErrorKind;
-use crate::{client::options::ResolverConfig, error::Result, options::ServerAddress};
+use crate::error::{ErrorKind, Redact};
+use crate::{
+    client::options::ResolverConfig,
+    error::Result,
+    options::{ClientOptions, ServerAddress, SrvHostValidator},
+};
+#[cfg(feature = "dns-resolver")]
+use hickory_proto::rr::RData;
 
 #[derive(Debug)]
 pub(crate) struct ResolvedConfig {
@@ -13,15 +19,58 @@ pub(crate) struct ResolvedConfig {
     pub(crate) load_balanced: Option<bool>,
 }
 
+#[cfg(feature = "dns-resolver")]
+#[derive(Debug, Clone)]
+pub(crate) struct RawLookupHosts {
+    pub(crate) hosts: Vec<(hickory_proto::rr::Name, u16)>,
+    pub(crate) min_ttl: Duration,
+}
+
+#[cfg(feature = "dns-resolver")]
+#[derive(Debug, Clone)]
+pub(crate) struct NormalLookupHosts {
+    hosts: Vec<(String, u16)>,
+    min_ttl: Duration,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LookupHosts {
     pub(crate) hosts: Vec<ServerAddress>,
     pub(crate) min_ttl: Duration,
 }
 
-impl LookupHosts {
-    #[cfg(feature = "dns-resolver")]
-    pub(crate) fn validate(mut self, original_hostname: &str, dm: DomainMismatch) -> Result<Self> {
+#[cfg(feature = "dns-resolver")]
+impl RawLookupHosts {
+    pub(crate) fn normalize(self) -> Result<NormalLookupHosts> {
+        let mut ok_hosts = vec![];
+        for (host, port) in self.hosts {
+            // spec normalization steps:
+            // The hostname MUST be normalized to lowercase using ASCII case folding
+            let host = host.to_lowercase();
+            // The hostname MUST be converted to its A-label (Punycode) form
+            let mut host = host.to_ascii();
+            // Any trailing `.` MUST be stripped
+            if host.ends_with('.') {
+                host.pop();
+            }
+
+            ok_hosts.push((host, port));
+        }
+        Ok(NormalLookupHosts {
+            hosts: ok_hosts,
+            min_ttl: self.min_ttl,
+        })
+    }
+}
+
+#[cfg(feature = "dns-resolver")]
+impl NormalLookupHosts {
+    pub(crate) fn validate(
+        self,
+        original_hostname: &str,
+        validator: Option<&dyn Fn(&str) -> bool>,
+        dm: DomainMismatch,
+    ) -> Result<LookupHosts> {
         let original_hostname_parts: Vec<_> = original_hostname.split('.').collect();
         let original_domain_name = if original_hostname_parts.len() >= 3 {
             &original_hostname_parts[1..]
@@ -30,11 +79,18 @@ impl LookupHosts {
         };
 
         let mut ok_hosts = vec![];
-        for addr in self.hosts.drain(..) {
-            let host = addr.host();
-            let hostname_parts: Vec<_> = host.split('.').collect();
-            if hostname_parts[1..].ends_with(original_domain_name) {
-                ok_hosts.push(addr);
+        for (host, port) in self.hosts {
+            let valid = if let Some(f) = validator {
+                f(&host)
+            } else {
+                let hostname_parts: Vec<_> = host.split('.').collect();
+                hostname_parts[1..].ends_with(original_domain_name)
+            };
+            if valid {
+                ok_hosts.push(ServerAddress::Tcp {
+                    host,
+                    port: Some(port),
+                });
             } else {
                 let message = format!(
                     "SRV lookup for {} returned result {}, which does not match domain name {}",
@@ -63,16 +119,21 @@ impl LookupHosts {
                 }
             }
         }
-        self.hosts = ok_hosts;
 
-        if self.hosts.is_empty() {
+        if ok_hosts.is_empty() {
             return Err(ErrorKind::DnsResolve {
-                message: format!("SRV lookup for {original_hostname} returned no records"),
+                message: format!(
+                    "SRV lookup for {} returned no records",
+                    Redact(original_hostname)
+                ),
             }
             .into());
         }
 
-        Ok(self)
+        Ok(LookupHosts {
+            hosts: ok_hosts,
+            min_ttl: self.min_ttl,
+        })
     }
 }
 
@@ -91,21 +152,46 @@ pub(crate) enum DomainMismatch {
 #[cfg(feature = "dns-resolver")]
 pub(crate) struct SrvResolver {
     resolver: crate::runtime::AsyncResolver,
-    srv_service_name: Option<String>,
+    options: SrvResolverOptions,
+}
+
+#[derive(Default)]
+pub(crate) struct SrvResolverOptions {
+    pub(crate) srv_service_name: Option<String>,
+    #[cfg_attr(not(feature = "dns-resolver"), expect(unused))]
+    pub(crate) srv_host_validator: Option<SrvHostValidator>,
+}
+
+impl std::fmt::Debug for SrvResolverOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            srv_service_name,
+            srv_host_validator: _,
+        } = self;
+        f.debug_struct("SrvResolverOptions")
+            .field("srv_service_name", srv_service_name)
+            .finish()
+    }
+}
+
+impl From<&ClientOptions> for SrvResolverOptions {
+    fn from(value: &ClientOptions) -> Self {
+        Self {
+            srv_service_name: value.srv_service_name.clone(),
+            srv_host_validator: value.srv_host_validator.clone(),
+        }
+    }
 }
 
 #[cfg(feature = "dns-resolver")]
 impl SrvResolver {
     pub(crate) async fn new(
         config: Option<ResolverConfig>,
-        srv_service_name: Option<String>,
+        options: SrvResolverOptions,
     ) -> Result<Self> {
         let resolver = crate::runtime::AsyncResolver::new(config.map(|c| c.inner)).await?;
 
-        Ok(Self {
-            resolver,
-            srv_service_name,
-        })
+        Ok(Self { resolver, options })
     }
 
     pub(crate) async fn resolve_client_options(
@@ -126,26 +212,18 @@ impl SrvResolver {
         Ok(config)
     }
 
-    async fn get_srv_hosts_unvalidated(&self, lookup_hostname: &str) -> Result<LookupHosts> {
-        use hickory_proto::rr::RData;
-
+    async fn get_srv_hosts_raw(&self, lookup_hostname: &str) -> Result<RawLookupHosts> {
         let srv_lookup = self.resolver.srv_lookup(lookup_hostname).await?;
         let mut hosts = vec![];
         let mut min_ttl = u32::MAX;
-        for record in srv_lookup.as_lookup().record_iter() {
-            let RData::SRV(srv) = record.data() else {
+        for record in srv_lookup.answers() {
+            let RData::SRV(srv) = &record.data else {
                 continue;
             };
-            let mut host = srv.target().to_utf8();
-            // Remove the trailing '.'
-            if host.ends_with('.') {
-                host.pop();
-            }
-            let port = Some(srv.port());
-            hosts.push(ServerAddress::Tcp { host, port });
-            min_ttl = std::cmp::min(min_ttl, record.ttl());
+            hosts.push((srv.target.clone(), srv.port));
+            min_ttl = std::cmp::min(min_ttl, record.ttl);
         }
-        Ok(LookupHosts {
+        Ok(RawLookupHosts {
             hosts,
             min_ttl: Duration::from_secs(min_ttl.into()),
         })
@@ -158,12 +236,23 @@ impl SrvResolver {
     ) -> Result<LookupHosts> {
         let lookup_hostname = format!(
             "_{}._tcp.{}",
-            self.srv_service_name.as_deref().unwrap_or("mongodb"),
+            self.options
+                .srv_service_name
+                .as_deref()
+                .unwrap_or("mongodb"),
             original_hostname
         );
-        self.get_srv_hosts_unvalidated(&lookup_hostname)
+        self.get_srv_hosts_raw(&lookup_hostname)
             .await?
-            .validate(original_hostname, dm)
+            .normalize()?
+            .validate(
+                original_hostname,
+                self.options
+                    .srv_host_validator
+                    .as_deref()
+                    .map(|f| f as &dyn Fn(&str) -> bool),
+                dm,
+            )
     }
 
     async fn get_txt_options(
@@ -175,7 +264,14 @@ impl SrvResolver {
             Some(response) => response,
             None => return Ok(()),
         };
-        let mut txt_records = txt_records_response.iter();
+        let mut txt_records =
+            txt_records_response
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::TXT(txt) => Some(txt),
+                    _ => None,
+                });
 
         let txt_record = match txt_records.next() {
             Some(record) => record,
@@ -185,15 +281,16 @@ impl SrvResolver {
         if txt_records.next().is_some() {
             return Err(ErrorKind::DnsResolve {
                 message: format!(
-                    "TXT lookup for {original_hostname} returned more than one record, but more \
-                     than one are not allowed with 'mongodb+srv'",
+                    "TXT lookup for {} returned more than one record, but more than one are not \
+                     allowed with 'mongodb+srv'",
+                    Redact(original_hostname),
                 ),
             }
             .into());
         }
 
         let txt_data: Vec<_> = txt_record
-            .txt_data()
+            .txt_data
             .iter()
             .map(|bytes| String::from_utf8_lossy(bytes.as_ref()).into_owned())
             .collect();
@@ -260,7 +357,7 @@ pub(crate) struct SrvResolver {}
 impl SrvResolver {
     pub(crate) async fn new(
         _config: Option<ResolverConfig>,
-        _srv_service_name: Option<String>,
+        _options: SrvResolverOptions,
     ) -> Result<Self> {
         Ok(Self {})
     }

@@ -23,6 +23,7 @@ use crate::{
     cmap::{PoolGeneration, StreamDescription},
     error::{Error, Result},
     event::cmap::{
+        CmapEvent,
         ConnectionCheckedInEvent,
         ConnectionCheckedOutEvent,
         ConnectionClosedEvent,
@@ -206,6 +207,10 @@ impl PooledConnection {
         Instant::now().duration_since(available_time) >= max_idle_time
     }
 
+    pub(crate) fn is_pinned(&self) -> bool {
+        matches!(self.state, PooledConnectionState::Pinned { .. })
+    }
+
     /// Whether this connection is to a mongos.
     pub(crate) fn is_sharded(&self) -> Result<bool> {
         Ok(self.stream_description()?.initial_server_type == ServerType::Mongos)
@@ -229,9 +234,7 @@ impl PooledConnection {
                 "cannot pin a checked-in connection (id = {})",
                 self.id
             ))),
-            PooledConnectionState::CheckedOut {
-                ref pool_manager, ..
-            } => {
+            PooledConnectionState::CheckedOut { pool_manager, .. } => {
                 let (tx, rx) = mpsc::channel(1);
                 self.state = PooledConnectionState::Pinned {
                     // Mark the connection as in-use while the operation currently using the
@@ -273,7 +276,7 @@ impl PooledConnection {
     /// Emit a [`ConnectionClosedEvent`] for this connection with the supplied reason.
     pub(crate) fn emit_closed_event(&self, reason: ConnectionClosedReason) {
         self.event_emitter
-            .emit_event(|| self.closed_event(reason).into());
+            .emit_event(|| CmapEvent::ConnectionClosed(self.closed_event(reason)));
     }
 
     pub(crate) fn stream_description(&self) -> Result<&StreamDescription> {
@@ -323,6 +326,7 @@ impl PooledConnection {
             reason,
             #[cfg(feature = "tracing-unstable")]
             error: self.connection.error.clone(),
+            service_id: self.service_id(),
         }
     }
 }

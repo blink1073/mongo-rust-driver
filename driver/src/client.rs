@@ -2,15 +2,14 @@ pub mod action;
 pub mod auth;
 #[cfg(feature = "in-use-encryption")]
 pub(crate) mod csfle;
-mod executor;
+pub(crate) mod executor;
 pub mod options;
 pub mod session;
 
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex as SyncMutex,
-    },
+    collections::HashSet,
+    fmt::Debug,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -19,6 +18,8 @@ pub use self::csfle::client_builder::*;
 use derive_where::derive_where;
 use futures_core::Future;
 use futures_util::FutureExt;
+use tokio::sync::Mutex;
+use tokio_util::task::TaskTracker;
 
 #[cfg(feature = "tracing-unstable")]
 use crate::trace::{
@@ -33,8 +34,7 @@ use crate::{
     concern::{ReadConcern, WriteConcern},
     db::Database,
     error::{Error, ErrorKind, Result},
-    event::command::CommandEvent,
-    id_set::IdSet,
+    event::command::{raw::RawCommandEvent, CommandEvent},
     operation::OverrideCriteriaFn,
     options::{
         ClientOptions,
@@ -52,9 +52,12 @@ use crate::{
     tracking_arc::TrackingArc,
     BoxFuture,
     ClientSession,
+    Collection,
+    Namespace,
+    TopologyType,
 };
 
-pub(crate) use executor::{HELLO_COMMAND_NAMES, REDACTED_COMMANDS};
+pub(crate) use executor::{retry::Retry, HELLO_COMMAND_NAMES, REDACTED_COMMANDS};
 pub(crate) use session::{ClusterTime, SESSIONS_UNSUPPORTED_COMMANDS};
 
 use session::{ServerSession, ServerSessionPool};
@@ -118,9 +121,31 @@ const DEFAULT_SERVER_SELECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// _all_ outstanding resource handles to be dropped, so they must either have been dropped before
 /// calling `shutdown` or in a concurrent task; see the documentation of `shutdown` for more
 /// details.
-#[derive(Debug, Clone)]
+///
+/// ## Overload Retry Behavior
+/// All operations executed by a `Client` may retry if the selected server is overloaded. An
+/// overload error is indicated by the
+/// [`SYSTEM_OVERLOADED_ERROR`](crate::error::SYSTEM_OVERLOADED_ERROR) error label. This behavior is
+/// functional with MongoDB Atlas server version 9.0 and above.
+///
+/// The following options can be configured to customize this behavior:
+/// - Set [`ClientOptions::retry_reads`] to false to disable retrying all reads. Note that this will
+///   also disable non-overload retries.
+/// - Set [`ClientOptions::retry_writes`] to false to disable retrying all writes. Note that this
+///   will also disable non-overload retries.
+/// - Set [`ClientOptions::max_adaptive_retries`] to adjust the number of retries to perform when
+///   overload errors are encountered.
+/// - Set [`ClientOptions::enable_overload_retargeting`] to deprioritize servers on which an
+///   overload error has occurred.
+#[derive(Clone)]
 pub struct Client {
     inner: TrackingArc<ClientInner>,
+}
+
+impl Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").finish()
+    }
 }
 
 #[allow(dead_code, unreachable_code, clippy::diverging_sub_expression)]
@@ -133,14 +158,14 @@ const _: fn() = || {
     assert_sync(_c);
 };
 
-#[derive(Debug)]
 struct ClientInner {
     topology: Topology,
     options: ClientOptions,
     session_pool: ServerSessionPool,
-    shutdown: Shutdown,
+    shutdown: ClientShutdown,
     dropped: AtomicBool,
     end_sessions_token: std::sync::Mutex<AsyncDropToken>,
+    token_bucket: Option<Mutex<u16>>,
     #[cfg(feature = "in-use-encryption")]
     csfle: tokio::sync::RwLock<Option<csfle::ClientState>>,
     #[cfg(feature = "opentelemetry")]
@@ -150,8 +175,8 @@ struct ClientInner {
 }
 
 #[derive(Debug)]
-struct Shutdown {
-    pending_drops: SyncMutex<IdSet<crate::runtime::AsyncJoinHandle<()>>>,
+struct ClientShutdown {
+    pending_drops: TaskTracker,
     executed: AtomicBool,
 }
 
@@ -186,16 +211,22 @@ impl Client {
         #[cfg(feature = "opentelemetry")]
         let tracer = options.tracer();
 
+        let token_bucket = options
+            .adaptive_retries
+            .unwrap_or(false)
+            .then(|| Mutex::new(MAX_BUCKET_CAPACITY));
+
         let inner = TrackingArc::new(ClientInner {
             topology: Topology::new(options.clone())?,
             session_pool: ServerSessionPool::new(),
             options,
-            shutdown: Shutdown {
-                pending_drops: SyncMutex::new(IdSet::new()),
+            shutdown: ClientShutdown {
+                pending_drops: TaskTracker::new(),
                 executed: AtomicBool::new(false),
             },
             dropped: AtomicBool::new(false),
             end_sessions_token,
+            token_bucket,
             #[cfg(feature = "in-use-encryption")]
             csfle: Default::default(),
             #[cfg(feature = "opentelemetry")]
@@ -303,7 +334,10 @@ impl Client {
         }
     }
 
-    pub(crate) async fn emit_command_event(&self, generate_event: impl FnOnce() -> CommandEvent) {
+    pub(crate) async fn emit_command_event(
+        &self,
+        generate_event: impl FnOnce() -> RawCommandEvent,
+    ) {
         #[cfg(test)]
         if self
             .inner
@@ -332,17 +366,20 @@ impl Client {
             return;
         }
 
-        let event = generate_event();
+        let raw_event = generate_event();
+        let mut event: Option<CommandEvent> = None;
         if let Some(tx) = test_channel {
+            let event = event.get_or_insert_with(|| raw_event.clone().into());
             let (msg, ack) = crate::runtime::AcknowledgedMessage::package(event.clone());
             let _ = tx.send(msg).await;
             ack.wait_for_acknowledgment().await;
         }
         #[cfg(feature = "tracing-unstable")]
         if let Some(ref tracing_emitter) = tracing_emitter {
-            tracing_emitter.handle(event.clone());
+            tracing_emitter.handle(raw_event.clone());
         }
         if let Some(handler) = &self.options().command_event_handler {
+            let event = event.unwrap_or_else(|| raw_event.into());
             handler.handle(event);
         }
     }
@@ -394,7 +431,8 @@ impl Client {
             .map(|db_name| self.database(db_name))
     }
 
-    /// Append new information to the metadata of the handshake with the server.
+    /// Append new information to the metadata of the handshake with the server.  The '|' character
+    /// is not allowed in any field.
     pub fn append_metadata(&self, driver_info: DriverInfo) -> Result<()> {
         self.inner
             .topology
@@ -406,34 +444,12 @@ impl Client {
 
     pub(crate) fn register_async_drop(&self) -> AsyncDropToken {
         let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<BoxFuture<'static, ()>>();
-        let (id_tx, id_rx) = tokio::sync::oneshot::channel::<crate::id_set::Id>();
-        let weak = self.weak();
-        let handle = crate::runtime::spawn(async move {
-            // Unwrap safety: the id is sent immediately after task creation, with no
-            // await points in between.
-            let id = id_rx.await.unwrap();
+        crate::runtime::spawn(self.inner.shutdown.pending_drops.track_future(async move {
             // If the cleanup channel is closed, that task was dropped.
             if let Ok(cleanup) = cleanup_rx.await {
                 cleanup.await;
             }
-            if let Some(client) = weak.upgrade() {
-                client
-                    .inner
-                    .shutdown
-                    .pending_drops
-                    .lock()
-                    .unwrap()
-                    .remove(&id);
-            }
-        });
-        let id = self
-            .inner
-            .shutdown
-            .pending_drops
-            .lock()
-            .unwrap()
-            .insert(handle);
-        let _ = id_tx.send(id);
+        }));
         AsyncDropToken {
             tx: Some(cleanup_tx),
         }
@@ -456,13 +472,6 @@ impl Client {
         self.inner.session_pool.contains(id).await
     }
 
-    #[cfg(test)]
-    pub(crate) fn disable_command_events(&self, disable: bool) {
-        self.inner
-            .disable_command_events
-            .store(disable, std::sync::atomic::Ordering::SeqCst);
-    }
-
     /// Get the address of the server selected according to the given criteria.
     /// This method is only used in tests.
     #[cfg(test)]
@@ -471,7 +480,7 @@ impl Client {
         criteria: Option<&SelectionCriteria>,
     ) -> Result<ServerAddress> {
         let (server, _) = self
-            .select_server(criteria, &[], OpSelectionInfo::new("Test select server"))
+            .select_server(criteria, None, OpSelectionInfo::new("Test select server"))
             .await?;
         Ok(server.address.clone())
     }
@@ -481,7 +490,7 @@ impl Client {
     async fn select_server(
         &self,
         criteria: Option<&SelectionCriteria>,
-        deprioritized: &[&ServerAddress],
+        deprioritized: Option<&HashSet<ServerAddress>>,
         op_info: OpSelectionInfo<'_>,
     ) -> Result<(SelectedServer, SelectionCriteria)> {
         let criteria =
@@ -585,6 +594,13 @@ impl Client {
             .collect()
     }
 
+    /// Sync workers related to this client. When this method completes, the following in-flight
+    /// CMAP events are guaranteed to have been emitted:
+    /// - `PoolCreated`
+    /// - `PoolCleared`
+    /// - `PoolReady`
+    /// - `PoolClosed`
+    /// - `ConnectionCheckedIn`
     #[cfg(test)]
     pub(crate) async fn sync_workers(&self) {
         self.inner.topology.updater().sync_workers().await;
@@ -593,6 +609,10 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn topology_description(&self) -> crate::sdam::TopologyDescription {
         self.inner.topology.latest().description.clone()
+    }
+
+    pub(crate) fn is_sharded(&self) -> bool {
+        self.inner.topology.latest().description.topology_type == TopologyType::Sharded
     }
 
     #[cfg(test)]
@@ -623,6 +643,7 @@ impl Client {
         }
     }
 
+    #[cfg(feature = "in-use-encryption")]
     pub(crate) fn weak(&self) -> WeakClient {
         WeakClient {
             inner: TrackingArc::downgrade(&self.inner),
@@ -659,7 +680,7 @@ impl Client {
                 &selection_criteria,
                 &state.description,
                 &state.servers(),
-                &[],
+                None,
             ) else {
                 // If a suitable server is not available, do not proceed with the operation to avoid
                 // spinning for server_selection_timeout.
@@ -677,17 +698,23 @@ impl Client {
         }
     }
 
+    pub(crate) fn collection(&self, ns: &Namespace) -> Collection<crate::bson::Document> {
+        self.database(&ns.db).collection(&ns.coll)
+    }
+
     #[cfg(feature = "opentelemetry")]
     pub(crate) fn tracer(&self) -> &opentelemetry::global::BoxedTracer {
         &self.inner.tracer
     }
 }
 
-#[derive(Clone, Debug)]
+#[cfg(feature = "in-use-encryption")]
+#[derive(Clone)]
 pub(crate) struct WeakClient {
     inner: crate::tracking_arc::Weak<ClientInner>,
 }
 
+#[cfg(feature = "in-use-encryption")]
 impl WeakClient {
     pub(crate) fn upgrade(&self) -> Option<Client> {
         self.inner.upgrade().map(|inner| Client { inner })
@@ -708,10 +735,6 @@ impl AsyncDropToken {
             #[cfg(debug_assertions)]
             panic!("exhausted AsyncDropToken");
         }
-    }
-
-    pub(crate) fn take(&mut self) -> Self {
-        Self { tx: self.tx.take() }
     }
 }
 
@@ -762,5 +785,61 @@ impl<'a> OpSelectionInfo<'a> {
             name,
             override_criteria: |_, _| None,
         }
+    }
+}
+
+/// Retry token bucket functionality. Note that the values used are scaled by a factor of 10 from
+/// those defined in the spec to allow for the use of integers.
+const MAX_BUCKET_CAPACITY: u16 = 10_000;
+const RETRY_TOKEN_RETURN_RATE: u16 = 1;
+const RETRY_TOKEN_CONSUME_RATE: u16 = 10;
+impl Client {
+    pub(crate) async fn consume_from_token_bucket(&self) -> bool {
+        let Some(ref bucket) = self.inner.token_bucket else {
+            return true;
+        };
+        let mut tokens = bucket.lock().await;
+        if *tokens >= RETRY_TOKEN_CONSUME_RATE {
+            *tokens -= RETRY_TOKEN_CONSUME_RATE;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) async fn deposit_success_in_token_bucket(&self, is_retry: bool) {
+        let Some(ref bucket) = self.inner.token_bucket else {
+            return;
+        };
+        let mut deposit = RETRY_TOKEN_RETURN_RATE;
+        if is_retry {
+            deposit += 10;
+        }
+        let mut tokens = bucket.lock().await;
+        *tokens = std::cmp::min(*tokens + deposit, MAX_BUCKET_CAPACITY);
+    }
+
+    pub(crate) async fn deposit_retry_error_in_token_bucket(&self) {
+        let Some(ref bucket) = self.inner.token_bucket else {
+            return;
+        };
+        let mut tokens = bucket.lock().await;
+        *tokens = std::cmp::min(*tokens + RETRY_TOKEN_RETURN_RATE, MAX_BUCKET_CAPACITY);
+    }
+
+    #[cfg(test)]
+    #[expect(dead_code)]
+    pub(crate) async fn get_num_tokens_in_bucket(&self) -> Option<u16> {
+        let bucket = self.inner.token_bucket.as_ref()?;
+        Some(*bucket.lock().await)
+    }
+
+    #[cfg(test)]
+    #[expect(dead_code)]
+    pub(crate) async fn set_num_tokens_in_bucket(&self, tokens: u16) {
+        let Some(ref bucket) = self.inner.token_bucket else {
+            return;
+        };
+        *bucket.lock().await = tokens;
     }
 }

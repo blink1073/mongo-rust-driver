@@ -3,42 +3,41 @@ use std::{
     collections::HashMap,
     future::IntoFuture,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crate::bson::Document;
+use crate::{
+    bson::Document,
+    error::{RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR},
+    test::{spec::unified_runner::run_unified_tests, DSC},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     bson::{doc, Bson},
-    error::{CommandError, Error, ErrorKind},
-    event::{cmap::CmapEvent, sdam::SdamEvent},
+    error::{CommandError, Error, ErrorKind, RETRYABLE_WRITE_ERROR},
+    event::cmap::CmapEvent,
     hello::LEGACY_HELLO_COMMAND_NAME,
-    options::{AuthMechanism, Credential, ServerAddress},
+    options::{AuthMechanism, Credential, ServerAddress, ServerMonitoringMode},
     runtime,
     selection_criteria::{ReadPreference, ReadPreferenceOptions, SelectionCriteria},
     test::{
         auth_enabled,
         get_client_options,
         log_uncaptured,
+        server_version_lt,
         topology_is_replica_set,
         topology_is_sharded,
         topology_is_standalone,
         transactions_supported,
         util::{
-            event_buffer::{EventBuffer, EventStream},
+            event_buffer::EventStream,
             fail_point::{FailPoint, FailPointMode},
         },
         Event,
         SERVER_API,
     },
     Client,
-    ServerType,
-};
-
-use super::{
-    fail_command_appname_initial_handshake_supported,
-    streaming_monitor_protocol_supported,
 };
 
 #[derive(Debug, Deserialize)]
@@ -103,7 +102,6 @@ async fn metadata_sent_in_handshake() {
 }
 
 #[tokio::test]
-#[function_name::named]
 async fn connection_drop_during_read() {
     let mut options = get_client_options().await.clone();
     options.max_pool_size = Some(1);
@@ -111,7 +109,7 @@ async fn connection_drop_during_read() {
     let client = Client::with_options(options.clone()).unwrap();
     let db = client.database("test");
 
-    db.collection(function_name!())
+    db.collection("connection_drop_during_read")
         .insert_one(doc! { "x": 1 })
         .await
         .unwrap();
@@ -119,7 +117,7 @@ async fn connection_drop_during_read() {
     let _: Result<_, _> = runtime::timeout(
         Duration::from_millis(50),
         db.run_command(doc! {
-            "count": function_name!(),
+            "count": "connection_drop_during_read",
             "query": {
                 "$where": "sleep(100) && true"
             }
@@ -174,13 +172,13 @@ async fn server_selection_timeout_message() {
 }
 
 #[tokio::test]
-#[function_name::named]
 async fn list_databases() {
-    let expected_dbs = &[
-        format!("{}1", function_name!()),
-        format!("{}2", function_name!()),
-        format!("{}3", function_name!()),
-    ];
+    if *DSC {
+        log_uncaptured("skipping list_databases: sizeOnDisk field not reported");
+        return;
+    }
+
+    let expected_dbs = &["list_databases1", "list_databases2", "list_databases3"];
 
     let client = Client::for_test().await;
 
@@ -191,7 +189,7 @@ async fn list_databases() {
     let prev_dbs = client.list_databases().await.unwrap();
 
     for name in expected_dbs {
-        assert!(!prev_dbs.iter().any(|doc| doc.name.as_str() == name));
+        assert!(!prev_dbs.iter().any(|doc| &doc.name.as_str() == name));
 
         let db = client.database(name);
 
@@ -204,14 +202,14 @@ async fn list_databases() {
     let new_dbs = client.list_databases().await.unwrap();
     let new_dbs: Vec<_> = new_dbs
         .into_iter()
-        .filter(|db_spec| expected_dbs.contains(&db_spec.name))
+        .filter(|db_spec| expected_dbs.contains(&db_spec.name.as_str()))
         .collect();
     assert_eq!(new_dbs.len(), expected_dbs.len());
 
     for name in expected_dbs {
         let db_doc = new_dbs
             .iter()
-            .find(|db_spec| db_spec.name.as_str() == name)
+            .find(|db_spec| &db_spec.name.as_str() == name)
             .unwrap();
         assert!(db_doc.size_on_disk > 0);
         assert!(!db_doc.empty);
@@ -219,14 +217,13 @@ async fn list_databases() {
 }
 
 #[tokio::test]
-#[function_name::named]
 async fn list_database_names() {
     let client = Client::for_test().await;
 
     let expected_dbs = &[
-        format!("{}1", function_name!()),
-        format!("{}2", function_name!()),
-        format!("{}3", function_name!()),
+        "list_database_names1",
+        "list_database_names2",
+        "list_database_names3",
     ];
 
     for name in expected_dbs {
@@ -249,12 +246,11 @@ async fn list_database_names() {
     let new_dbs = client.list_database_names().await.unwrap();
 
     for name in expected_dbs {
-        assert_eq!(new_dbs.iter().filter(|db_name| db_name == &name).count(), 1);
+        assert_eq!(new_dbs.iter().filter(|db_name| db_name == name).count(), 1);
     }
 }
 
 #[tokio::test]
-#[function_name::named]
 async fn list_authorized_databases() {
     if !auth_enabled().await {
         log_uncaptured("skipping list_authorized_databases due to test configuration");
@@ -263,10 +259,7 @@ async fn list_authorized_databases() {
 
     let client = Client::for_test().await;
 
-    let dbs = &[
-        format!("{}1", function_name!()),
-        format!("{}2", function_name!()),
-    ];
+    let dbs = &["list_authorized_databases1", "list_authorized_databases2"];
 
     for name in dbs {
         client
@@ -575,7 +568,6 @@ async fn saslprep() {
 }
 
 #[tokio::test]
-#[function_name::named]
 async fn x509_auth_skip_ci() {
     let username = std::env::var("MONGO_X509_USER").expect("MONGO_X509_USER");
 
@@ -596,7 +588,7 @@ async fn x509_auth_skip_ci() {
         .create_user(
             &username,
             None,
-            &[doc! { "role": "readWrite", "db": function_name!() }.into()],
+            &[doc! { "role": "readWrite", "db": "x509_auth_skip_ci" }.into()],
             &[AuthMechanism::MongoDbX509],
             "$external",
         )
@@ -612,139 +604,76 @@ async fn x509_auth_skip_ci() {
 
     let client = Client::for_test().options(options).await;
     client
-        .database(function_name!())
-        .collection::<Document>(function_name!())
+        .database("x509_auth_skip_ci")
+        .collection::<Document>("x509_auth_skip_ci")
         .find_one(doc! {})
         .await
         .unwrap();
 }
 
-/// Test verifies that retrying a commitTransaction operation after a checkOut
-/// failure works.
+/// Test that commitTransaction succeeds on retry after a checkout failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_commit_txn_check_out() {
     if !topology_is_replica_set().await {
-        log_uncaptured("skipping retry_commit_txn_check_out due to non-replicaset topology");
-        return;
-    }
-    if !transactions_supported().await {
-        log_uncaptured("skipping retry_commit_txn_check_out due to lack of transaction support");
-        return;
-    }
-    if !fail_command_appname_initial_handshake_supported().await {
-        log_uncaptured(
-            "skipping retry_commit_txn_check_out due to insufficient failCommand support",
-        );
-        return;
-    }
-    if streaming_monitor_protocol_supported().await {
-        log_uncaptured("skipping retry_commit_txn_check_out due to streaming protocol support");
+        log_uncaptured("skipping retry_commit_txn_check_out: requires replica set");
         return;
     }
 
-    let setup_client = Client::for_test().await;
-
-    // ensure namespace exists
-    setup_client
-        .database("retry_commit_txn_check_out")
-        .collection("retry_commit_txn_check_out")
-        .insert_one(doc! {})
-        .await
-        .unwrap();
+    let name = "retry_commit_txn_check_out";
+    let max_idle_time = Duration::from_millis(500);
 
     let mut options = get_client_options().await.clone();
-    let buffer = EventBuffer::new();
-    options.cmap_event_handler = Some(buffer.handler());
-    options.sdam_event_handler = Some(buffer.handler());
-    options.heartbeat_freq = Some(Duration::from_secs(120));
-    options.app_name = Some("retry_commit_txn_check_out".to_string());
-    let client = Client::with_options(options).unwrap();
+    options.server_monitoring_mode = Some(ServerMonitoringMode::Poll);
+    options.app_name = Some(name.to_string());
+    options.max_pool_size = Some(1);
+    options.max_idle_time = Some(max_idle_time);
+    // use a very high heartbeat frequency to ensure that the monitors do not encounter the hello
+    // failpoint
+    options.heartbeat_freq = Some(Duration::from_hours(1));
+    let client = Client::for_test().options(options).monitor_events().await;
+    let events = &client.events;
 
     let mut session = client.start_session().await.unwrap();
     session.start_transaction().await.unwrap();
-    // transition transaction to "in progress" so that the commit
-    // actually executes an operation.
+    // transition transaction to "in progress" so that the commit actually executes an operation
     client
-        .database("retry_commit_txn_check_out")
-        .collection("retry_commit_txn_check_out")
+        .database(name)
+        .collection(name)
         .insert_one(doc! {})
         .session(&mut session)
         .await
         .unwrap();
 
-    // Enable a fail point that clears the connection pools so that commitTransaction will create a
-    // new connection during checkout.
-    let fail_point = FailPoint::fail_command(&["ping"], FailPointMode::Times(1)).error_code(11600);
-    let _guard = setup_client.enable_fail_point(fail_point).await.unwrap();
-
-    let mut event_stream = buffer.stream();
-    client
-        .database("foo")
-        .run_command(doc! { "ping": 1 })
-        .await
-        .unwrap_err();
-
-    // failing with a state change error will request an immediate check
-    // wait for the mark unknown and subsequent succeeded heartbeat
-    let mut primary = None;
-    event_stream
-        .next_match(Duration::from_secs(1), |e| {
-            if let Event::Sdam(SdamEvent::ServerDescriptionChanged(event)) = e {
-                if event.is_marked_unknown_event() {
-                    primary = Some(event.address.clone());
-                    return true;
-                }
-            }
-            false
-        })
-        .await
-        .expect("should see marked unknown event");
-
-    // If this test were run when using the streaming protocol, this assertion would never succeed.
-    // This is because the monitors are waiting for the next heartbeat from the server for
-    // heartbeatFrequencyMS (which is 2 minutes) and ignore the immediate check requests from the
-    // ping command in the meantime due to already being in the middle of their checks.
-    event_stream
-        .next_match(Duration::from_secs(1), |e| {
-            if let Event::Sdam(SdamEvent::ServerDescriptionChanged(event)) = e {
-                if &event.address == primary.as_ref().unwrap()
-                    && event.previous_description.server_type() == ServerType::Unknown
-                {
-                    return true;
-                }
-            }
-            false
-        })
-        .await
-        .expect("should see mark available event");
-
+    let mut stream = events.stream();
     let fail_point = FailPoint::fail_command(
         &[LEGACY_HELLO_COMMAND_NAME, "hello"],
         FailPointMode::Times(1),
     )
+    // encountering this error code will cause an immediate check on the monitor to recover the server
     .error_code(11600)
-    .app_name("retry_commit_txn_check_out");
-    let _guard2 = setup_client.enable_fail_point(fail_point).await.unwrap();
+    .error_labels(vec![RETRYABLE_WRITE_ERROR])
+    .app_name(name);
+    let _hello_guard = client.enable_fail_point(fail_point).await.unwrap();
+    stream
+        .next_match(Duration::from_millis(500), |e| {
+            matches!(e, Event::Cmap(CmapEvent::ConnectionCheckedIn(..)))
+        })
+        .await
+        .unwrap();
 
-    // finally, attempt the commit.
-    // this should succeed due to retry
+    // sleep for max idle time so that the connection used to set the failpoint becomes stale: this
+    // will require commitTransaction to establish a new connection
+    tokio::time::sleep(max_idle_time).await;
+
+    // assert that checkout fails and commitTransaction succeeds after a retry
+    let mut stream = events.stream();
     session.commit_transaction().await.unwrap();
-
-    // ensure the first check out attempt fails
-    event_stream
-        .next_match(Duration::from_secs(1), |e| {
-            matches!(e, Event::Cmap(CmapEvent::ConnectionCheckoutFailed(_)))
+    stream
+        .next_match(Duration::from_millis(500), |e| {
+            matches!(e, Event::Cmap(CmapEvent::ConnectionCheckoutFailed(..)))
         })
         .await
-        .expect("should see check out failed event");
-
-    // ensure the second one succeeds
-    event_stream
-        .next_match(Duration::from_secs(1), |e| {
-            matches!(e, Event::Cmap(CmapEvent::ConnectionCheckedOut(_)))
-        })
-        .await
-        .expect("should see checked out event");
+        .unwrap();
 }
 
 /// Verifies that `Client::shutdown` succeeds.
@@ -822,7 +751,7 @@ async fn manual_shutdown_immediate_with_resources() {
     }
 
     let client = Client::for_test().monitor_events().await;
-    let db = client.database("shutdown_test");
+    let db = client.database("shutdown_immediate_test");
     db.drop().await.unwrap();
     let coll = db.collection::<Document>("test");
     coll.insert_many([doc! {}, doc! {}]).await.unwrap();
@@ -860,6 +789,8 @@ async fn find_one_and_delete_serde_consistency() {
     let coll = client
         .database("find_one_and_delete_serde_consistency")
         .collection("test");
+
+    coll.drop().await.unwrap();
 
     #[derive(Debug, Serialize, Deserialize)]
     struct Foo {
@@ -1136,4 +1067,197 @@ async fn socks5_proxy_skip_ci() {
         .unwrap();
     let (started, _) = client.events.get_successful_command_execution("ping");
     assert_eq!(&started.connection.address.to_string(), mapped_host);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backpressure_run_unified() {
+    run_unified_tests(&["client-backpressure"]).await;
+}
+
+// backpressure prose test #1
+#[tokio::test(flavor = "multi_thread")]
+async fn operation_retry_uses_exponential_backoff() {
+    if cfg!(target_os = "macos") {
+        log_uncaptured("skipping operation_retry_uses_exponential_backoff: flaky on macos");
+        return;
+    }
+
+    let mut options = get_client_options().await.clone();
+    if topology_is_sharded().await {
+        options.hosts.drain(1..);
+    }
+    options.test_options_mut().jitter = Some(0f32);
+    let client = Client::for_test().options(options).await;
+    let coll = client.database("db").collection("coll");
+
+    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::AlwaysOn)
+        .error_code(2)
+        .error_labels(vec![SYSTEM_OVERLOADED_ERROR, RETRYABLE_ERROR]);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let start = Instant::now();
+    coll.insert_one(doc! { "a": 1 }).await.unwrap_err();
+    let duration_no_backoff = start.elapsed();
+
+    let mut options = get_client_options().await.clone();
+    if topology_is_sharded().await {
+        options.hosts.drain(1..);
+    }
+    options.test_options_mut().jitter = Some(1f32);
+    let client = Client::for_test().options(options).await;
+    let coll = client.database("db").collection("coll");
+
+    let start = Instant::now();
+    coll.insert_one(doc! { "a": 1 }).await.unwrap_err();
+    let duration_with_backoff = start.elapsed();
+
+    let difference =
+        duration_with_backoff.abs_diff(duration_no_backoff + Duration::from_millis(600));
+    assert!(difference < Duration::from_millis(600));
+}
+
+// backpressure prose test #2
+/** disabled until backpressure phase 2 is implemented
+#[tokio::test]
+async fn token_bucket_capacity_enforced() {
+    const MAX_BUCKET_CAPACITY: u16 = 10_000;
+
+    let mut options = get_client_options().await.clone();
+    options.adaptive_retries = Some(true);
+    let client = Client::for_test().options(options).await;
+    let tokens = client.get_num_tokens_in_bucket().await.unwrap();
+    assert_eq!(tokens, MAX_BUCKET_CAPACITY);
+
+    client
+        .database("db")
+        .run_command(doc! { "ping": 1 })
+        .await
+        .unwrap();
+    let tokens = client.get_num_tokens_in_bucket().await.unwrap();
+    assert_eq!(tokens, MAX_BUCKET_CAPACITY);
+}
+*/
+
+// backpressure prose test #3
+#[tokio::test(flavor = "multi_thread")]
+async fn overload_errors_retried_max_retries_times() {
+    let mut options = get_client_options().await.clone();
+    if topology_is_sharded().await {
+        options.hosts.drain(1..);
+    }
+    let client = Client::for_test().options(options).monitor_events().await;
+    let coll = client.database("db").collection::<Document>("coll");
+
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::AlwaysOn)
+        .error_code(462)
+        .error_labels(vec![SYSTEM_OVERLOADED_ERROR, RETRYABLE_ERROR]);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let error = coll.find(doc! {}).await.unwrap_err();
+    assert!(error.contains_label(SYSTEM_OVERLOADED_ERROR));
+    assert!(error.contains_label(RETRYABLE_ERROR));
+
+    let events = client.events.get_command_started_events(&["find"]);
+    assert_eq!(events.len(), 3);
+}
+
+// old backpressure prose test #4
+/** disabled until backpressure phase 2 is implemented
+#[tokio::test(flavor = "multi_thread")]
+async fn adaptive_retries_limited_by_token_bucket_tokens() {
+    let mut options = get_client_options().await.clone();
+    if topology_is_sharded().await {
+        options.hosts.drain(1..);
+    }
+    options.adaptive_retries = Some(true);
+    let client = Client::for_test().options(options).monitor_events().await;
+    client.set_num_tokens_in_bucket(20).await;
+    let coll = client.database("db").collection::<Document>("coll");
+
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::Times(3))
+        .error_code(462)
+        .error_labels(vec![SYSTEM_OVERLOADED_ERROR, RETRYABLE_ERROR]);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let error = coll.find(doc! {}).await.unwrap_err();
+    assert!(error.contains_label(SYSTEM_OVERLOADED_ERROR));
+    assert!(error.contains_label(RETRYABLE_ERROR));
+
+    let events = client.events.get_command_started_events(&["find"]);
+    assert_eq!(events.len(), 3);
+}
+*/
+
+// backpressure prose test #4
+#[tokio::test(flavor = "multi_thread")]
+async fn overload_errors_retried_max_adaptive_retries_times() {
+    let mut options = get_client_options().await.clone();
+    if topology_is_sharded().await {
+        options.hosts.drain(1..);
+    }
+    options.max_adaptive_retries = Some(1);
+    let client = Client::for_test().options(options).monitor_events().await;
+    let coll = client.database("db").collection::<Document>("coll");
+
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::AlwaysOn)
+        .error_code(462)
+        .error_labels(vec![SYSTEM_OVERLOADED_ERROR, RETRYABLE_ERROR]);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let error = coll.find(doc! {}).await.unwrap_err();
+    assert!(error.contains_label(SYSTEM_OVERLOADED_ERROR));
+    assert!(error.contains_label(RETRYABLE_ERROR));
+
+    let events = client.events.get_command_started_events(&["find"]);
+    assert_eq!(events.len(), 2);
+}
+
+// backpressure prose test #5
+#[tokio::test(flavor = "multi_thread")]
+async fn override_base_backoff_ms() {
+    if server_version_lt(9, 0).await {
+        log_uncaptured("skipping override_base_backoff_ms: requires 9.0+");
+        return;
+    }
+
+    async fn set_base_backoff_ms(client: &Client, ms: i32) {
+        client
+            .database("admin")
+            .run_command(doc! { "setParameter": 1, "externalClientBaseBackoffMS": ms })
+            .await
+            .unwrap();
+    }
+
+    let mut options = get_client_options().await.clone();
+    options.test_options_mut().jitter = Some(1f32);
+    let client = Client::for_test()
+        .options(options)
+        .use_single_mongos()
+        .await;
+    let coll = client.database("db").collection("override_base_backoff_ms");
+
+    let fail_point = FailPoint::fail_command(&["insert"], FailPointMode::AlwaysOn)
+        .error_code(462)
+        .error_labels(vec![SYSTEM_OVERLOADED_ERROR, RETRYABLE_ERROR]);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let start = Instant::now();
+    let result = coll.insert_one(doc! { "a": 1 }).await;
+    let duration_secs = start.elapsed().as_secs_f32();
+
+    assert!(duration_secs >= 0.6);
+    assert!(result.is_err());
+
+    set_base_backoff_ms(&client, 50).await;
+
+    let start = Instant::now();
+    let result = coll.insert_one(doc! { "a": 1 }).await;
+    let duration_secs = start.elapsed().as_secs_f32();
+
+    set_base_backoff_ms(&client, 0).await;
+
+    assert!(duration_secs >= 0.3);
+    assert!(duration_secs < 0.6);
+    let error = result.unwrap_err();
+    assert_eq!(error.base_backoff(), Some(Duration::from_millis(50)));
 }

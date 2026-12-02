@@ -11,18 +11,20 @@ use crate::{
     bson_util,
     cmap::{Command, RawCommandResponse, StreamDescription},
     coll::options::UpdateModifications,
-    error::{ErrorKind, Result},
+    error::{Error, Result},
     operation::{
         append_options_to_raw_document,
         find_and_modify::options::Modification,
-        OperationWithDefaults,
+        Base,
+        BaseOperation,
+        OperationImpl,
         Retryability,
     },
-    options::WriteConcern,
+    options::{ClientOptions, WriteConcern},
     Collection,
 };
 
-use super::{ExecutionContext, UpdateOrReplace};
+use super::{ResponseContext, UpdateOrReplace};
 
 pub(crate) struct FindAndModify<T: DeserializeOwned> {
     target: Collection<Document>,
@@ -55,22 +57,11 @@ impl<T: DeserializeOwned> FindAndModify<T> {
     }
 }
 
-impl<T: DeserializeOwned> OperationWithDefaults for FindAndModify<T> {
+impl<T: DeserializeOwned> BaseOperation for FindAndModify<T> {
     type O = Option<T>;
     const NAME: &'static CStr = cstr!("findAndModify");
 
-    fn build(&mut self, description: &StreamDescription) -> Result<Command> {
-        if let Some(ref options) = self.options {
-            if options.hint.is_some() && description.max_wire_version.unwrap_or(0) < 8 {
-                return Err(ErrorKind::InvalidArgument {
-                    message: "Specifying a hint to find_one_and_x is not supported on server \
-                              versions < 4.4"
-                        .to_string(),
-                }
-                .into());
-            }
-        }
-
+    fn build(&mut self, _description: &StreamDescription) -> Result<Command> {
         let mut body = rawdoc! {
             Self::NAME: self.target.name(),
             "query": RawDocumentBuf::try_from(&self.query)?,
@@ -91,24 +82,22 @@ impl<T: DeserializeOwned> OperationWithDefaults for FindAndModify<T> {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
+        response.validate_single_write()?;
         #[derive(Debug, Deserialize)]
-        pub(crate) struct Response {
+        struct Response {
+            // deserializing directly into Option<T> doesn't report an error if `value` is missing
             value: RawBson,
         }
-        let response: Response = response.body()?;
-
-        match response.value {
-            RawBson::Document(doc) => Ok(Some(deserialize_from_slice(doc.as_bytes())?)),
+        let body = response.body::<Response>()?;
+        match body.value {
+            RawBson::Document(ref doc) => Ok(Some(deserialize_from_slice(doc.as_bytes())?)),
             RawBson::Null => Ok(None),
-            other => Err(ErrorKind::InvalidResponse {
-                message: format!(
-                    "expected document for value field of findAndModify response, but instead got \
-                     {other:?}"
-                ),
-            }
-            .into()),
+            ref other => Err(Error::invalid_response(format!(
+                "expected document for value field of findAndModify response, but instead got \
+                 {other:?}",
+            ))),
         }
     }
 
@@ -119,8 +108,8 @@ impl<T: DeserializeOwned> OperationWithDefaults for FindAndModify<T> {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
-        Retryability::Write
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        Retryability::write(options)
     }
 
     fn target(&self) -> super::OperationTarget {
@@ -129,6 +118,10 @@ impl<T: DeserializeOwned> OperationWithDefaults for FindAndModify<T> {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl<T: DeserializeOwned> OperationImpl for FindAndModify<T> {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

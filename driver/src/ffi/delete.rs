@@ -48,7 +48,7 @@ unsafe fn parse_delete_options(
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::coll::options::DeleteOptions> {
     let mut options = crate::coll::options::DeleteOptions::default();
-    options.write_concern = ctx.write_concern();
+    options.write_concern = ctx.write_concern()?;
 
     if opts.is_null() {
         return Ok(options);
@@ -85,7 +85,7 @@ unsafe fn parse_delete_options(
 /// - `filter` must be a valid BSON document pointer
 /// - `opts` may be null (use defaults)
 /// - `ctx` may be null (no session/write concern)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_delete_one(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -140,7 +140,7 @@ pub unsafe extern "C" fn mongo_delete_one(
 /// # Safety
 ///
 /// Same safety requirements as `mongo_delete_one`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_delete_many(
     client: *mut MongoClient,
     ctx: *const OperationContext,

@@ -5,24 +5,20 @@ use crate::{
     bson_compat::{cstr, CStr},
     bson_util,
     cmap::{Command, RawCommandResponse, StreamDescription},
-    cursor::CursorSpecification,
+    cursor::common::CursorSpecification,
     error::Result,
-    operation::{append_options, OperationTarget, Retryability},
-    options::{AggregateOptions, ReadPreference, SelectionCriteria, WriteConcern},
+    operation::{append_options, Base, OperationImpl, OperationTarget, Retryability},
+    options::{AggregateOptions, ClientOptions, ReadPreference, SelectionCriteria, WriteConcern},
 };
 
-use super::{
-    ExecutionContext,
-    OperationWithDefaults,
-    WriteConcernOnlyBody,
-    SERVER_4_4_0_WIRE_VERSION,
-};
+use super::{BaseOperation, ResponseContext};
 
 #[derive(Debug)]
 pub(crate) struct Aggregate {
     target: OperationTarget,
     pipeline: Vec<Document>,
     options: Option<AggregateOptions>,
+    is_out_or_merge: bool,
 }
 
 impl Aggregate {
@@ -31,17 +27,26 @@ impl Aggregate {
         pipeline: impl IntoIterator<Item = Document>,
         options: Option<AggregateOptions>,
     ) -> Self {
+        let pipeline = pipeline.into_iter().collect::<Vec<_>>();
+        let is_out_or_merge = pipeline
+            .last()
+            .map(|stage| {
+                let stage = bson_util::first_key(stage);
+                stage == Some("$out") || stage == Some("$merge")
+            })
+            .unwrap_or(false);
         Self {
             target,
-            pipeline: pipeline.into_iter().collect(),
+            pipeline,
             options,
+            is_out_or_merge,
         }
     }
 }
 
 // IMPORTANT: If new method implementations are added here, make sure `ChangeStreamAggregate` has
 // the equivalent delegations.
-impl OperationWithDefaults for Aggregate {
+impl BaseOperation for Aggregate {
     type O = CursorSpecification;
 
     const NAME: &'static CStr = cstr!("aggregate");
@@ -57,7 +62,7 @@ impl OperationWithDefaults for Aggregate {
 
         append_options(&mut body, self.options.as_ref())?;
 
-        if self.is_out_or_merge() {
+        if self.is_out_or_merge {
             if let Ok(cursor_doc) = body.get_document_mut("cursor") {
                 cursor_doc.remove("batchSize");
             }
@@ -76,28 +81,21 @@ impl OperationWithDefaults for Aggregate {
     fn handle_response_cow<'a>(
         &'a self,
         response: std::borrow::Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
+        context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        if self.is_out_or_merge() {
-            let wc_error_info = response.body::<WriteConcernOnlyBody>()?;
-            wc_error_info.validate()?;
+        if self.is_out_or_merge {
+            response.validate_single_write()?;
         };
-
-        let description = context.connection.stream_description()?;
-
-        // The comment should only be propagated to getMore calls on 4.4+.
-        let comment = if description.max_wire_version.unwrap_or(0) < SERVER_4_4_0_WIRE_VERSION {
-            None
-        } else {
-            self.options.as_ref().and_then(|opts| opts.comment.clone())
-        };
-
         CursorSpecification::new(
             response.into_owned(),
-            description.server_address.clone(),
+            context
+                .connection
+                .stream_description()?
+                .server_address
+                .clone(),
             self.options.as_ref().and_then(|opts| opts.batch_size),
             self.options.as_ref().and_then(|opts| opts.max_await_time),
-            comment,
+            self.options.as_ref().and_then(|opts| opts.comment.clone()),
         )
     }
 
@@ -122,16 +120,24 @@ impl OperationWithDefaults for Aggregate {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
-        if self.is_out_or_merge() {
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        if self.is_out_or_merge {
             Retryability::None
         } else {
-            Retryability::Read
+            Retryability::read(options)
+        }
+    }
+
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+        if self.is_out_or_merge {
+            options.retry_writes != Some(false)
+        } else {
+            options.retry_reads != Some(false)
         }
     }
 
     fn override_criteria(&self) -> super::OverrideCriteriaFn {
-        if !self.is_out_or_merge() {
+        if !self.is_out_or_merge {
             return |_, _| None;
         }
         |criteria, topology| {
@@ -155,27 +161,22 @@ impl OperationWithDefaults for Aggregate {
         self.target.clone()
     }
 
+    fn is_after_cluster_time_write(&self) -> bool {
+        false
+    }
+
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for Aggregate {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]
 impl crate::otel::OtelInfoDefaults for Aggregate {
     fn output_cursor_id(output: &Self::O) -> Option<i64> {
         Some(output.id())
-    }
-}
-
-impl Aggregate {
-    /// Returns whether this is a $out or $merge aggregation operation.
-    fn is_out_or_merge(&self) -> bool {
-        self.pipeline
-            .last()
-            .map(|stage| {
-                let stage = bson_util::first_key(stage);
-                stage == Some("$out") || stage == Some("$merge")
-            })
-            .unwrap_or(false)
     }
 }
 

@@ -38,7 +38,7 @@ use crate::{
     },
     options::ServerAddress,
     runtime::AcknowledgmentReceiver,
-    sdam::{BroadcastMessage, TopologyUpdater},
+    sdam::{topology::TopologyShutdown, BroadcastMessage, TopologyUpdater},
 };
 use connection_requester::ConnectionRequester;
 use manager::PoolManager;
@@ -70,6 +70,7 @@ impl ConnectionPool {
         connection_establisher: ConnectionEstablisher,
         server_updater: TopologyUpdater,
         options: Option<ConnectionPoolOptions>,
+        shutdown: TopologyShutdown,
         #[cfg(feature = "tracing-unstable")] topology_id: ObjectId,
     ) -> Self {
         let event_handler = options
@@ -93,6 +94,7 @@ impl ConnectionPool {
             server_updater,
             event_emitter.clone(),
             options.clone(),
+            shutdown,
         );
 
         event_emitter.emit_event(|| {
@@ -136,10 +138,9 @@ impl ConnectionPool {
     pub(crate) async fn check_out(&self) -> Result<PooledConnection> {
         let time_started = Instant::now();
         self.event_emitter.emit_event(|| {
-            ConnectionCheckoutStartedEvent {
+            CmapEvent::ConnectionCheckoutStarted(ConnectionCheckoutStartedEvent {
                 address: self.address.clone(),
-            }
-            .into()
+            })
         });
 
         let response = self.connection_requester.request().await;
@@ -157,20 +158,20 @@ impl ConnectionPool {
 
         match conn {
             Ok(ref conn) => {
-                self.event_emitter
-                    .emit_event(|| conn.checked_out_event(time_started).into());
+                self.event_emitter.emit_event(|| {
+                    CmapEvent::ConnectionCheckedOut(conn.checked_out_event(time_started))
+                });
             }
 
             Err(ref _err) => {
                 self.event_emitter.emit_event(|| {
-                    ConnectionCheckoutFailedEvent {
+                    CmapEvent::ConnectionCheckoutFailed(ConnectionCheckoutFailedEvent {
                         address: self.address.clone(),
                         reason: ConnectionCheckoutFailedReason::ConnectionError,
                         #[cfg(feature = "tracing-unstable")]
                         error: Some(_err.clone()),
                         duration: Instant::now() - time_started,
-                    }
-                    .into()
+                    })
                 });
             }
         }

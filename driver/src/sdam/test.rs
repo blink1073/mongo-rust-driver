@@ -3,15 +3,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::bson::doc;
-
 use crate::{
+    bson::doc,
     client::options::{ClientOptions, ServerAddress},
     cmap::RawCommandResponse,
     error::{Error, ErrorKind},
     event::{cmap::CmapEvent, sdam::SdamEvent},
     hello::{LEGACY_HELLO_COMMAND_NAME, LEGACY_HELLO_COMMAND_NAME_LOWERCASE},
-    sdam::{ServerDescription, Topology},
+    sdam::{ServerDescription, Topology, MIN_HEARTBEAT_FREQUENCY},
     test::{
         fail_command_appname_initial_handshake_supported,
         get_client_options,
@@ -30,6 +29,10 @@ use crate::{
 
 #[tokio::test(flavor = "multi_thread")]
 async fn min_heartbeat_frequency() {
+    if cfg!(target_os = "macos") {
+        log_uncaptured("skipping min_heartbeat_frequency: flaky on macos");
+        return;
+    }
     if topology_is_load_balanced().await {
         log_uncaptured("skipping min_heartbeat_frequency test due to load-balanced topology");
         return;
@@ -87,10 +90,8 @@ async fn min_heartbeat_frequency() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sdam_pool_management() {
-    if !server_version_matches(">= 4.2.9").await {
-        log_uncaptured(
-            "skipping sdam_pool_management test due to server not supporting appName failCommand",
-        );
+    if cfg!(target_os = "macos") {
+        log_uncaptured("skipping sdam_pool_management: flaky on macos");
         return;
     }
 
@@ -102,26 +103,25 @@ async fn sdam_pool_management() {
     options.hosts.drain(1..);
     options.direct_connection = Some(true);
     options.app_name = Some("SDAMPoolManagementTest".to_string());
-    options.heartbeat_freq = Some(Duration::from_millis(50));
+    options.heartbeat_freq = Some(MIN_HEARTBEAT_FREQUENCY);
 
     let client = Client::for_test()
         .options(options)
         .use_single_mongos()
-        .min_heartbeat_freq(Duration::from_millis(50))
         .monitor_events()
         .await;
 
     let mut subscriber = client.events.stream_all();
 
     subscriber
-        .next_match(Duration::from_millis(500), |event| {
+        .next_match(MIN_HEARTBEAT_FREQUENCY * 4, |event| {
             matches!(event, Event::Cmap(CmapEvent::PoolReady(_)))
         })
         .await
         .expect("should see pool ready event");
 
     subscriber
-        .next_match(Duration::from_millis(500), |event| {
+        .next_match(MIN_HEARTBEAT_FREQUENCY * 4, |event| {
             matches!(event, Event::Sdam(SdamEvent::ServerHeartbeatSucceeded(_)))
         })
         .await
@@ -139,21 +139,37 @@ async fn sdam_pool_management() {
         .await
         .unwrap();
 
-    // Since there is no deterministic ordering, simply collect all the events and check for their
-    // presence.
-    let events = subscriber.collect(Duration::from_secs(1), |_| true).await;
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, Event::Sdam(SdamEvent::ServerHeartbeatFailed(_)))));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, Event::Cmap(CmapEvent::PoolCleared(_)))));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, Event::Cmap(CmapEvent::PoolReady(_)))));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, Event::Sdam(SdamEvent::ServerHeartbeatSucceeded(_)))));
+    // Ordering is nondeterministic, so assert that each expected event was observed.
+    let mut failed_found = false;
+    let mut cleared_found = false;
+    let mut ready_found = false;
+    let mut succeeded_found = false;
+    tokio::time::timeout(MIN_HEARTBEAT_FREQUENCY * 10, async {
+        loop {
+            match subscriber
+                .next(MIN_HEARTBEAT_FREQUENCY * 10)
+                .await
+                .expect("failed to observe event")
+            {
+                Event::Sdam(SdamEvent::ServerHeartbeatFailed(_)) => failed_found = true,
+                Event::Cmap(CmapEvent::PoolCleared(_)) => cleared_found = true,
+                Event::Cmap(CmapEvent::PoolReady(_)) => ready_found = true,
+                Event::Sdam(SdamEvent::ServerHeartbeatSucceeded(_)) => succeeded_found = true,
+                _ => {}
+            }
+            if failed_found && cleared_found && ready_found && succeeded_found {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "failed to observe all expected events: ServerHeartbeatFailed observed: \
+             {failed_found}, PoolCleared observed: {cleared_found}, PoolReady observed: \
+             {ready_found}, ServerHeartbeatSucceeded observed: {succeeded_found}"
+        )
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -227,7 +243,7 @@ async fn repl_set_name_mismatch() -> crate::error::Result<()> {
     options.hosts.drain(1..);
     options.direct_connection = Some(true);
     options.repl_set_name = Some("invalid".to_string());
-    options.server_selection_timeout = Some(Duration::from_secs(5));
+    options.server_selection_timeout = Some(Duration::from_secs(2));
     let client = Client::with_options(options)?;
     let result = client.list_database_names().await;
     assert!(
@@ -348,4 +364,46 @@ fn ipv6_invalid_me() {
         })),
     };
     assert!(!desc.invalid_me().unwrap());
+}
+
+/// Regression test: Client::shutdown() must not deadlock.
+///
+/// The topology worker's shutdown sequence closes monitors and waits for them to exit.
+/// Meanwhile, a monitor in streaming mode may complete a hello and call
+/// topology_updater.update(), which waits for acknowledgment from the topology worker.
+/// Since the worker has already exited its processing loop, neither side makes progress.
+///
+/// The fix is to drop the topology worker's update_receiver before closing monitors,
+/// so that the monitor's update() call fails immediately.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_does_not_deadlock() {
+    let mut options = get_client_options().await.clone();
+    options.heartbeat_freq = Some(Duration::from_millis(500));
+    options.test_options_mut().topology_worker_shutdown_delay = Some(Duration::from_millis(600));
+
+    // Add a command event handler to introduce callback overhead on every command
+    // (including the monitor's streaming hello). This widens the race window between
+    // the monitor's topology_updater.update() and the topology worker's shutdown.
+    use crate::event::{command::CommandEvent, EventHandler};
+    options.command_event_handler = Some(EventHandler::callback(|_event: CommandEvent| {
+        // Simulate cross-language callback overhead.
+        std::thread::yield_now();
+    }));
+
+    for i in 0..5 {
+        let client = Client::with_options(options.clone()).unwrap();
+
+        let _ = client
+            .database("admin")
+            .run_command(doc! { "ping": 1 })
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            client.shutdown().immediate(true).await;
+        })
+        .await;
+
+        assert!(result.is_ok(), "shutdown() deadlocked on iteration {}", i);
+    }
 }

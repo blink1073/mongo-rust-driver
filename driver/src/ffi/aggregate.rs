@@ -84,9 +84,9 @@ unsafe fn parse_aggregate_options(
     let mut options = crate::coll::options::AggregateOptions::default();
 
     // Always set context-derived options
-    options.read_concern = ctx.read_concern();
-    options.write_concern = ctx.write_concern();
-    options.selection_criteria = ctx.read_preference().map(SelectionCriteria::ReadPreference);
+    options.read_concern = ctx.read_concern()?;
+    options.write_concern = ctx.write_concern()?;
+    options.selection_criteria = ctx.read_preference()?.map(SelectionCriteria::ReadPreference);
 
     if opts.is_null() {
         return Ok(options);
@@ -128,7 +128,7 @@ unsafe fn parse_aggregate_options(
 }
 
 /// Run an aggregation pipeline on a collection.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_aggregate_collection(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -225,7 +225,7 @@ pub unsafe extern "C" fn mongo_aggregate_collection(
 }
 
 /// Run an aggregation pipeline on a database.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_aggregate_database(
     client: *mut MongoClient,
     ctx: *const OperationContext,

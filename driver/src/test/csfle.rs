@@ -4,12 +4,17 @@ mod azure_imds; // requires mock IMDS server
 #[cfg(feature = "openssl-tls")]
 #[path = "csfle/kmip.rs"]
 mod kmip; // requires KMIP server
+#[path = "csfle/kms_http_proxy.rs"]
+mod kms_http_proxy; // requires HTTP proxy servers
 #[cfg(not(feature = "openssl-tls"))]
 #[path = "csfle/kms_retry.rs"]
 mod kms_retry; // requires mock HTTP server
 #[cfg(feature = "aws-auth")]
 #[path = "csfle/on_demand_aws.rs"]
 mod on_demand_aws; // requires AWS credentials to be set or unset
+#[cfg(feature = "azure-kms")]
+#[path = "csfle/on_demand_azure.rs"]
+mod on_demand_azure; // requires Azure
 #[cfg(feature = "gcp-kms")]
 #[path = "csfle/on_demand_gcp.rs"]
 mod on_demand_gcp; // requires GCP
@@ -20,7 +25,10 @@ mod spec; // requires environment variables listed below
 
 use std::{env, path::PathBuf};
 
-use crate::bson::{doc, Document, RawBson};
+use crate::{
+    bson::{doc, Document, RawBson},
+    client_encryption::AwsMasterKey,
+};
 use anyhow::Context;
 use mongocrypt::ctx::{Algorithm, KmsProvider, KmsProviderType};
 use std::sync::LazyLock;
@@ -55,8 +63,12 @@ static FLE_AZURE_TENANTID: LazyLock<String> = LazyLock::new(|| get_env_var("FLE_
 static FLE_AZURE_CLIENTID: LazyLock<String> = LazyLock::new(|| get_env_var("FLE_AZURE_CLIENTID"));
 static FLE_AZURE_CLIENTSECRET: LazyLock<String> =
     LazyLock::new(|| get_env_var("FLE_AZURE_CLIENTSECRET"));
+static FLE_AZURE_ACCESSTOKEN: LazyLock<String> =
+    LazyLock::new(|| get_env_var("CSFLE_AZURE_ACCESS_TOKEN"));
 static FLE_GCP_EMAIL: LazyLock<String> = LazyLock::new(|| get_env_var("FLE_GCP_EMAIL"));
 static FLE_GCP_PRIVATEKEY: LazyLock<String> = LazyLock::new(|| get_env_var("FLE_GCP_PRIVATEKEY"));
+static FLE_GCP_ACCESSTOKEN: LazyLock<String> =
+    LazyLock::new(|| get_env_var("CSFLE_GCP_ACCESS_TOKEN"));
 
 // Additional environment variables. These values should be set to the relevant local paths/ports.
 #[cfg(feature = "azure-kms")]
@@ -212,6 +224,13 @@ static KV_NAMESPACE: LazyLock<Namespace> =
 static DISABLE_CRYPT_SHARED: LazyLock<bool> =
     LazyLock::new(|| env::var("DISABLE_CRYPT_SHARED").is_ok_and(|s| s == "true"));
 
+static AWS_MASTER_KEY: LazyLock<AwsMasterKey> = LazyLock::new(|| {
+    AwsMasterKey::builder()
+        .region("us-east-1")
+        .key("arn:aws:kms:us-east-1:579766882180:key/89fcc2c4-08b0-4bd9-9f25-e30687b580d0")
+        .build()
+});
+
 async fn init_client() -> Result<(EventClient, Collection<Document>)> {
     let client = Client::for_test().monitor_events().await;
     let datakeys = client
@@ -353,6 +372,17 @@ pub(crate) fn fill_kms_placeholders(
 
         for (key, value) in config.iter_mut() {
             if value.as_document() == Some(&placeholder) {
+                if key.eq_ignore_ascii_case("accesstoken") {
+                    let token = if provider == KmsProvider::azure() {
+                        &*FLE_AZURE_ACCESSTOKEN
+                    } else if provider == KmsProvider::gcp() {
+                        &*FLE_GCP_ACCESSTOKEN
+                    } else {
+                        panic!("no test access token for {provider:?}");
+                    };
+                    *value = crate::bson::Bson::String(token.clone());
+                    continue;
+                }
                 let test_kms_provider =
                     test_kms_provider.unwrap_or_else(|| panic!("missing config for {provider:?}"));
                 let placeholder_value = test_kms_provider
@@ -368,4 +398,9 @@ pub(crate) fn fill_kms_placeholders(
     }
 
     kms_providers
+}
+
+#[test]
+fn version_is_nonzero() {
+    assert_ne!(mongocrypt::version(), "0.0.0");
 }

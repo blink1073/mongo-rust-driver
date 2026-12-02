@@ -1,4 +1,19 @@
-use crate::test::spec::unified_runner::run_unified_tests;
+use futures::StreamExt;
+use opentelemetry::SpanId;
+
+use crate::{
+    bson::{doc, Document},
+    otel::testing::{ClientTracing, ObserveTracingMessages},
+    test::{
+        get_client_options,
+        log_uncaptured,
+        spec::unified_runner::run_unified_tests,
+        topology_is_standalone,
+        transactions_supported,
+        util::fail_point::{FailPoint, FailPointMode},
+    },
+    Client,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_unified_operation() {
@@ -8,4 +23,516 @@ async fn run_unified_operation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_unified_transaction() {
     run_unified_tests(&["open-telemetry", "transaction"]).await;
+}
+
+// Prose Test 3: getMore inside a withTransaction callback nests under the transaction span
+#[tokio::test]
+async fn with_transaction_get_more_nests() {
+    if !transactions_supported().await {
+        log_uncaptured("skipping with_transaction_get_more_nests: requires transactions");
+        return;
+    }
+
+    // 1. Create a MongoClient with tracing enabled.
+    let mut options = get_client_options().await.clone();
+    let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages::default());
+    options.tracing = Some(tracing_opts);
+    let client = Client::for_test().options(options).await;
+
+    // 2. Insert three documents into a test collection.
+    let coll = client
+        .database("with_transaction_get_more_nests")
+        .collection::<Document>("test");
+    coll.drop().await.unwrap();
+    coll.insert_many([
+        doc! {"name": "doc one"},
+        doc! {"name": "doc two"},
+        doc! {"name": "doc three"},
+    ])
+    .await
+    .unwrap();
+
+    // 3. Start a session and call withTransaction. In the callback, create a cursor over that
+    //    collection with find and a batchSize of 2, then iterate the cursor until it is exhausted.
+    //    This sends exactly one getMore inside the transaction.
+    let mut session = client.start_session().await.unwrap();
+    session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let mut cursor = coll
+                .find(doc! {})
+                .session(&mut *session)
+                .batch_size(2)
+                .await?;
+            let mut stream = cursor.stream(session);
+            while stream.next().await.is_some() {}
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 4. Assert that a transaction span was emitted, and that both the find operation span and the
+    //    getMore operation span are nested directly under it.
+    let spans = tracing.get_spans();
+    let root_spans = spans.get(&SpanId::INVALID).expect("root spans");
+    let txn_span = root_spans
+        .iter()
+        .find(|s| s.name == "transaction")
+        .expect("transaction span");
+    let child_spans = spans
+        .get(&txn_span.span_context.span_id())
+        .expect("transaction child spans");
+    assert!(child_spans
+        .iter()
+        .any(|s| s.name == "find with_transaction_get_more_nests.test"));
+    assert!(child_spans
+        .iter()
+        .any(|s| s.name == "getMore with_transaction_get_more_nests.test"));
+}
+
+// Prose Test 4: getMore records the cursor id it sent, not the cursor id returned
+#[tokio::test]
+async fn get_more_cursor_id() {
+    // 1. Create a MongoClient with tracing enabled.
+    let mut options = get_client_options().await.clone();
+    let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages::default());
+    options.tracing = Some(tracing_opts);
+    let client = Client::for_test().options(options).await;
+
+    // 2. Insert three documents into a test collection.
+    let coll = client
+        .database("get_more_cursor_id")
+        .collection::<Document>("test");
+    coll.drop().await.unwrap();
+    coll.insert_many([
+        doc! {"name": "doc one"},
+        doc! {"name": "doc two"},
+        doc! {"name": "doc three"},
+    ])
+    .await
+    .unwrap();
+
+    // 3. Create a cursor over that collection with find and a batchSize of 2. Consume the first
+    //    batch, then record the cursor id before iterating further.
+    let mut cursor = coll.find(doc! {}).batch_size(2).await.unwrap();
+    cursor.next().await.unwrap().unwrap();
+    cursor.next().await.unwrap().unwrap();
+    let cursor_id = cursor.raw().unwrap().id();
+
+    // 4. Iterate the cursor until it is exhausted. This sends exactly one getMore, and the server's
+    //    reply to that getMore returns a cursor id of 0.
+    while cursor.next().await.is_some() {}
+
+    // 5. Assert that both the getMore operation span and the getMore command span have a
+    //    db.mongodb.cursor_id attribute whose value equals the cursor id recorded in step 3.
+    let spans = tracing.get_spans();
+    let op_span = spans
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|s| s.name == "getMore get_more_cursor_id.test")
+        .expect("operation span");
+    assert!(op_span
+        .attributes
+        .iter()
+        .any(|a| a.key.as_str() == "db.mongodb.cursor_id"
+            && a.value == opentelemetry::Value::I64(cursor_id)));
+    let cmd_span = spans
+        .get(&op_span.span_context.span_id())
+        .expect("operation span children")
+        .iter()
+        .find(|s| s.name == "getMore")
+        .expect("command span");
+    assert!(cmd_span
+        .attributes
+        .iter()
+        .any(|a| a.key.as_str() == "db.mongodb.cursor_id"
+            && a.value == opentelemetry::Value::I64(cursor_id)));
+}
+
+// Prose Test 5: error.type is the exception class name for a non-server error
+#[tokio::test(flavor = "multi_thread")]
+async fn error_type_is_exception_type_non_server_err() {
+    // Fail points can misdirect on replicated topologies.
+    if !topology_is_standalone().await {
+        log_uncaptured(
+            "skipping error_type_is_exception_type_non_server_err: non-standalone topology",
+        );
+        return;
+    }
+
+    // 1. Create a MongoClient with tracing enabled and retryReads disabled.
+    let mut options = get_client_options().await.clone();
+    let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages::default());
+    options.tracing = Some(tracing_opts);
+    options.retry_reads = Some(false);
+    let client = Client::for_test().options(options).await;
+
+    // 2. Configure a failCommand fail point on find with closeConnection: true.
+    let fail_point =
+        FailPoint::fail_command(&["find"], FailPointMode::AlwaysOn).close_connection(true);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    // 3. Call find on a test collection and let it fail.
+    let result = client
+        .database("error_type_is_exception_type_non_server_err")
+        .collection::<Document>("test")
+        .find(doc! {})
+        .await;
+    assert!(result.is_err());
+
+    // 4. Assert that the command span's error.type attribute equals its exception.type attribute.
+    let spans = tracing.get_spans();
+    let cmd_span = spans
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|s| s.name == "find")
+        .expect("command span");
+    let error_type = cmd_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "error.type")
+        .expect("error.type");
+    let exception_type = cmd_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "exception.type")
+        .expect("exception.type");
+    assert_eq!(error_type.value, exception_type.value);
+
+    // 5. Assert that the operation span's error.type attribute equals its exception.type attribute.
+    let op_span = spans
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|s| s.name == "find error_type_is_exception_type_non_server_err.test")
+        .expect("operation span");
+    let error_type = op_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "error.type")
+        .expect("error.type");
+    let exception_type = op_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "exception.type")
+        .expect("exception.type");
+    assert_eq!(error_type.value, exception_type.value);
+}
+
+// Prose Test 6: error.type on the operation span is the exception class name for a server error
+#[tokio::test(flavor = "multi_thread")]
+async fn error_type_is_exception_type_server_err() {
+    // Fail points can misdirect on replicated topologies.
+    if !topology_is_standalone().await {
+        log_uncaptured("skipping error_type_is_exception_type_server_err: non-standalone topology");
+        return;
+    }
+
+    // 1. Create a MongoClient with tracing enabled.
+    let mut options = get_client_options().await.clone();
+    let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages::default());
+    options.tracing = Some(tracing_opts);
+    let client = Client::for_test().options(options).await;
+
+    // 2. Configure a failCommand fail point on find with a non-retryable errorCode.
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::AlwaysOn).error_code(1234);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    // 3. Call find on a test collection and let it fail.
+    let result = client
+        .database("error_type_is_exception_type_non_server_err")
+        .collection::<Document>("test")
+        .find(doc! {})
+        .await;
+    assert!(result.is_err());
+
+    // 4. Assert that the operation span's error.type attribute equals its exception.type attribute,
+    // and that both differ from the db.response.status_code attribute on the find command span.
+    let spans = tracing.get_spans();
+    let cmd_span = spans
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|s| s.name == "find")
+        .expect("command span");
+    let status_code = cmd_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "db.response.status_code")
+        .expect("db.response.status_code");
+    let op_span = spans
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|s| s.name == "find error_type_is_exception_type_non_server_err.test")
+        .expect("operation span");
+    let error_type = op_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "error.type")
+        .expect("error.type");
+    let exception_type = op_span
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == "exception.type")
+        .expect("exception.type");
+    assert_eq!(error_type.value, exception_type.value);
+    assert_ne!(error_type.value, status_code.value);
+    assert_ne!(exception_type.value, status_code.value);
+}
+
+mod server_trace {
+    use std::{collections::HashSet, path::PathBuf, sync::LazyLock};
+
+    use serde_json::Value;
+    use tokio::time::Duration;
+
+    use super::*;
+
+    /// Prose Test 7: Server spans join the driver's trace
+    #[tokio::test]
+    #[ignore]
+    async fn server_span_joins_driver_trace() {
+        // 1. Create a MongoClient with tracing enabled.
+        let mut options = get_client_options().await.clone();
+        let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages::default());
+        options.tracing = Some(tracing_opts);
+        let client = Client::for_test().options(options).await;
+
+        // 2. Perform an insertOne operation on a test collection and record the driver's command
+        //    span for the resulting insert command (its traceId and spanId).
+        client
+            .database("server_trace")
+            .collection::<Document>("test")
+            .insert_one(doc! {})
+            .await
+            .unwrap();
+        let spans = tracing.get_spans();
+        let cmd_span = spans
+            .values()
+            .flatten()
+            .find(|s| s.name == "insert")
+            .expect("insert command span");
+        let trace_id = cmd_span.span_context.trace_id();
+        let span_id = cmd_span.span_context.span_id();
+
+        // 3. Poll OTEL_TRACE_DIR until a server span appears whose traceId equals the command
+        //    span's traceId, or the timeout elapses.
+        let trace_id_hex = trace_id.to_string();
+        let found = find_spans(|span| span["traceId"] == trace_id_hex, 1).await;
+
+        // 4. Assert that exactly one such server span exists for the insert command and that its
+        //    parentSpanId equals the driver command span's spanId.
+        let [server_span] = found.as_slice() else {
+            panic!("expected a single span, got {found:#?}");
+        };
+        assert_eq!(server_span["name"], "insert");
+        assert_eq!(server_span["parentSpanId"], span_id.to_string());
+    }
+
+    /// Prose Test 8: One server span per retry attempt
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn one_server_span_per_retry() {
+        // 1. Create a MongoClient with tracing enabled and retryable reads enabled (the default).
+        let mut options = get_client_options().await.clone();
+        let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages::default());
+        options.tracing = Some(tracing_opts);
+        options.retry_reads = Some(true);
+        let client = Client::for_test()
+            .options(options)
+            .use_single_mongos()
+            .await;
+
+        // 2. Configure the following failpoint:
+        let _fp = client.enable_fail_point(
+            FailPoint::fail_command(&["find"], FailPointMode::Times(1)).error_code(91),  // ShutdownInProgress (retryable)
+        ).await.unwrap();
+
+        // 3. Perform a find operation and assert it succeeds. Record the driver's command spans for
+        //    both find attempts (the failed first attempt and the successful retry); assert they
+        //    share one traceId and have distinct spanId values.
+        client
+            .database("one_server_span_per_retry")
+            .collection::<Document>("test")
+            .find(doc! {})
+            .await
+            .unwrap();
+        let spans = tracing.get_spans();
+        let cmd_spans: Vec<_> = spans
+            .values()
+            .flatten()
+            .filter(|s| s.name == "find")
+            .collect();
+        let &[fail_span, retry_span] = cmd_spans.as_slice() else {
+            panic!("expected 2 spans, got {cmd_spans:#?}");
+        };
+        assert_eq!(
+            fail_span.span_context.trace_id(),
+            retry_span.span_context.trace_id()
+        );
+        assert_ne!(
+            fail_span.span_context.span_id(),
+            retry_span.span_context.span_id()
+        );
+
+        // 4. Poll OTEL_TRACE_DIR for server spans with that traceId.
+        let trace_id_hex = fail_span.span_context.trace_id().to_string();
+        let found = find_spans(|span| span["traceId"] == trace_id_hex, 2).await;
+
+        // 5. Assert that there are exactly two server spans whose parentSpanId is one of the two
+        //    command span spanIds, and that each attempt's command span has exactly one such child
+        //    (i.e. the server spans are parented per attempt, not both under one span).
+        let fail_span_id = fail_span.span_context.span_id().to_string();
+        let retry_span_id = retry_span.span_context.span_id().to_string();
+        let expected_ids = [fail_span_id.as_str(), retry_span_id.as_str()];
+        assert_eq!(
+            found
+                .iter()
+                .filter(|span| expected_ids.contains(&span["parentSpanId"].as_str().unwrap()))
+                .count(),
+            2,
+            "expected 2 spans parented by {expected_ids:?}, span list {found:#?}",
+        );
+        for id in expected_ids {
+            assert_eq!(
+                found
+                    .iter()
+                    .filter(|span| span["parentSpanId"] == id)
+                    .count(),
+                1,
+                "expected 1 span parented by {id:?}, span list {found:#?}",
+            );
+        }
+    }
+
+    // Prose Test 9: No trace context for authentication and monitoring commands
+    #[tokio::test]
+    #[ignore]
+    async fn no_trace_for_auth() {
+        // 1. Create a MongoClient with tracing enabled against a deployment that requires
+        //    authentication.
+        let mut options = get_client_options().await.clone();
+        let (tracing, tracing_opts) = ClientTracing::new(&ObserveTracingMessages::default());
+        options.tracing = Some(tracing_opts);
+        options.retry_reads = Some(true);
+        let client = Client::for_test()
+            .options(options)
+            .use_single_mongos()
+            .await;
+
+        // 2.Perform a find operation on a test collection, so that connection handshakes,
+        // authentication (e.g. saslStart/saslContinue), and server monitoring (hello) have all
+        // occurred.
+        client
+            .database("no_trace_for_auth")
+            .collection::<Document>("test")
+            .find(doc! {})
+            .await
+            .unwrap();
+
+        // 3. Record the set of traceId values of every span emitted by the driver.
+        let spans = tracing.get_spans();
+        let trace_ids: HashSet<_> = spans
+            .values()
+            .flatten()
+            .map(|s| s.span_context.trace_id().to_string())
+            .collect();
+        let find_span = spans
+            .values()
+            .flatten()
+            .find(|s| s.name == "find")
+            .expect("find command span");
+
+        // 4. Poll OTEL_TRACE_DIR until the server span for the find command appears (this bounds
+        //    the wait for the remaining assertions), then collect all server spans whose traceId is
+        //    in the recorded set.
+        let find_id_hex = find_span.span_context.trace_id().to_string();
+        find_spans(|s| s["traceId"] == find_id_hex, 1).await;
+        let found = find_spans(
+            |s| {
+                s["traceId"]
+                    .as_str()
+                    .is_some_and(|tid| trace_ids.contains(tid))
+            },
+            0,
+        )
+        .await;
+
+        // 5. Assert that no collected server span corresponds to an authentication or monitoring
+        //    command (hello, legacy hello, saslStart, saslContinue, authenticate): the driver
+        //    attaches no trace context to those commands, so any server spans they produce cannot
+        //    join the driver's traces.
+        const DISALLOWED_COMMANDS: &[&str] = &[
+            "hello",
+            "isMaster",
+            "ismaster",
+            "saslStart",
+            "saslContinue",
+            "authenticate",
+            "getnonce",
+        ];
+        assert!(
+            !found.iter().any(|s| s["name"]
+                .as_str()
+                .is_some_and(|n| DISALLOWED_COMMANDS.contains(&n))),
+            "span for auth or monitoring command present: {:#?}",
+            found,
+        );
+    }
+
+    async fn find_spans(pred: impl Fn(&Value) -> bool, min_count: usize) -> Vec<Value> {
+        const TIMEOUT: Duration = Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let found: Vec<_> = read_spans().into_iter().filter(&pred).collect();
+            if found.len() >= min_count {
+                return found;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {min_count} spans in {TRACE_DIR:?}, found {found:#?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    static TRACE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+        let dir = std::env::var("OTEL_TRACE_DIR").expect("env var OTEL_TRACE_DIR unset");
+        if dir.is_empty() {
+            panic!("env var OTEL_TRACE_DIR empty");
+        }
+        PathBuf::from(dir)
+    });
+
+    fn read_spans() -> Vec<Value> {
+        let mut out = vec![];
+        for entry in walkdir::WalkDir::new(&*TRACE_DIR)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            eprintln!("reading {:?}", entry.path());
+            let text = match std::fs::read_to_string(entry.path()) {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("unable to read {:?}: {e}", entry.path());
+                    continue;
+                }
+            };
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let Ok(batch) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                for rs in batch["resourceSpans"].as_array().into_iter().flatten() {
+                    for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
+                        out.extend(ss["spans"].as_array().into_iter().flatten().cloned());
+                    }
+                }
+            }
+        }
+
+        out
+    }
 }

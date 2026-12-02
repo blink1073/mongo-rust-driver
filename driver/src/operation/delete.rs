@@ -3,14 +3,14 @@ use crate::{
     bson_compat::{cstr, CStr},
     cmap::{Command, RawCommandResponse, StreamDescription},
     collation::Collation,
-    error::{convert_insert_many_error, Result},
-    operation::{append_options, OperationWithDefaults, Retryability, WriteResponseBody},
-    options::{DeleteOptions, Hint, WriteConcern},
+    error::Result,
+    operation::{append_options, Base, BaseOperation, OperationImpl, Retryability},
+    options::{ClientOptions, DeleteOptions, Hint, WriteConcern},
     results::DeleteResult,
     Collection,
 };
 
-use super::ExecutionContext;
+use super::ResponseContext;
 
 #[derive(Debug)]
 pub(crate) struct Delete {
@@ -40,7 +40,7 @@ impl Delete {
     }
 }
 
-impl OperationWithDefaults for Delete {
+impl BaseOperation for Delete {
     type O = DeleteResult;
 
     const NAME: &'static CStr = cstr!("delete");
@@ -76,13 +76,11 @@ impl OperationWithDefaults for Delete {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        let response: WriteResponseBody = response.body()?;
-        response.validate().map_err(convert_insert_many_error)?;
-
+        response.validate_single_write()?;
         Ok(DeleteResult {
-            deleted_count: response.n,
+            deleted_count: response.extract_n()?,
         })
     }
 
@@ -93,12 +91,16 @@ impl OperationWithDefaults for Delete {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
         if self.limit == 1 {
-            Retryability::Write
+            Retryability::write(options)
         } else {
             Retryability::None
         }
+    }
+
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+        options.retry_writes != Some(false)
     }
 
     fn target(&self) -> super::OperationTarget {
@@ -107,6 +109,10 @@ impl OperationWithDefaults for Delete {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for Delete {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

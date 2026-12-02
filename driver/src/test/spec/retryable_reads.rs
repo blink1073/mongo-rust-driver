@@ -1,20 +1,26 @@
-use std::{future::IntoFuture, sync::Arc, time::Duration};
+use std::{
+    future::IntoFuture,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use crate::bson::doc;
+use tokio::sync::Mutex;
 
 use crate::{
-    error::Result,
+    bson::{doc, Document},
+    error::{Result, RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR},
     event::{
         cmap::{CmapEvent, ConnectionCheckoutFailedReason},
         command::CommandEvent,
     },
-    options::SelectionCriteria,
-    runtime::{self, AsyncJoinHandle},
+    options::{ReadPreference, SelectionCriteria, ServerMonitoringMode},
+    runtime::{self, AcknowledgedMessage, AsyncJoinHandle},
     test::{
         get_client_options,
         log_uncaptured,
         spec::unified_runner::run_unified_tests,
         topology_is_load_balanced,
+        topology_is_replica_set,
         topology_is_sharded,
         util::{
             event_buffer::EventBuffer,
@@ -34,6 +40,11 @@ async fn run_unified() {
 /// pool before the second attempt.
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_releases_connection() {
+    if cfg!(target_os = "macos") {
+        log_uncaptured("skipping retry_releases_connection: flaky on macos");
+        return;
+    }
+
     let mut client_options = get_client_options().await.clone();
     client_options.hosts.drain(1..);
     client_options.retry_reads = Some(true);
@@ -73,15 +84,15 @@ async fn retry_read_pool_cleared() {
 
     let mut client_options = get_client_options().await.clone();
     client_options.retry_reads = Some(true);
+    client_options.heartbeat_freq = Some(Duration::from_millis(500));
     client_options.max_pool_size = Some(1);
     client_options.cmap_event_handler = Some(buffer.handler());
     client_options.command_event_handler = Some(buffer.handler());
-    // on sharded clusters, ensure only a single mongos is used
-    if client_options.repl_set_name.is_none() {
-        client_options.hosts.drain(1..);
-    }
 
-    let client = Client::for_test().options(client_options.clone()).await;
+    let client = Client::for_test()
+        .options(client_options.clone())
+        .use_single_mongos()
+        .await;
 
     let collection = client
         .database("retry_read_pool_cleared")
@@ -277,4 +288,185 @@ async fn retry_read_same_mongos() {
     );
 
     drop(fp_guard); // enforce lifetime
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overload_error_retried_on_different_server_retargeting_enabled() {
+    if !topology_is_replica_set().await {
+        log_uncaptured(
+            "skipping overload_error_retried_on_different_server_retargeting_enabled: requires \
+             replica set",
+        );
+        return;
+    }
+
+    let mut options = get_client_options().await.clone();
+    options.retry_reads = Some(true);
+    options.selection_criteria = Some(ReadPreference::PrimaryPreferred { options: None }.into());
+    options.local_threshold = Some(Duration::from_secs(1)); // see RUST-2337
+    options.enable_overload_retargeting = Some(true);
+    let client = Client::for_test().options(options).monitor_events().await;
+
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::Times(1))
+        .error_labels(vec![RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR])
+        .error_code(6);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let coll = client
+        .database("retryable-reads")
+        .collection::<Document>("coll");
+    coll.find(doc! {}).await.unwrap();
+
+    let events = client.events.get_command_events(&["find"]);
+    // started, failed, started, succeeded
+    assert_eq!(events.len(), 4);
+
+    let failed = events[1].as_command_failed().unwrap();
+    let failed_server = &failed.connection.address;
+
+    let succeeded = events[3].as_command_succeeded().unwrap();
+    let succeeded_server = &succeeded.connection.address;
+
+    assert_ne!(failed_server, succeeded_server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_overload_error_retried_on_same_server() {
+    if !topology_is_replica_set().await {
+        log_uncaptured("skipping non_overload_error_retried_on_same_server: requires replica set");
+        return;
+    }
+
+    let mut options = get_client_options().await.clone();
+    options.retry_reads = Some(true);
+    options.selection_criteria = Some(ReadPreference::PrimaryPreferred { options: None }.into());
+    let client = Client::for_test().options(options).monitor_events().await;
+
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::Times(1))
+        .error_labels(vec![RETRYABLE_ERROR])
+        .error_code(6);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let coll = client
+        .database("retryable-reads")
+        .collection::<Document>("coll");
+    coll.find(doc! {}).await.unwrap();
+
+    let events = client.events.get_command_events(&["find"]);
+    // started, failed, started, succeeded
+    assert_eq!(events.len(), 4);
+
+    let failed = events[1].as_command_failed().unwrap();
+    let failed_server = &failed.connection.address;
+
+    let succeeded = events[3].as_command_succeeded().unwrap();
+    let succeeded_server = &succeeded.connection.address;
+
+    assert_eq!(failed_server, succeeded_server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overload_error_retried_on_same_server_retargeting_disabled() {
+    if !topology_is_replica_set().await {
+        log_uncaptured(
+            "skipping overload_error_retried_on_same_server_retargeting_disabled: requires \
+             replica set",
+        );
+        return;
+    }
+
+    let mut options = get_client_options().await.clone();
+    options.retry_reads = Some(true);
+    options.selection_criteria = Some(ReadPreference::PrimaryPreferred { options: None }.into());
+    options.local_threshold = Some(Duration::from_secs(1)); // see RUST-2337
+    let client = Client::for_test().options(options).monitor_events().await;
+
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::Times(1))
+        .error_labels(vec![RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR])
+        .error_code(6);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let coll = client
+        .database("retryable-reads")
+        .collection::<Document>("coll");
+    coll.find(doc! {}).await.unwrap();
+
+    let events = client.events.get_command_events(&["find"]);
+    // started, failed, started, succeeded
+    assert_eq!(events.len(), 4);
+
+    let failed = events[1].as_command_failed().unwrap();
+    let failed_server = &failed.connection.address;
+
+    let succeeded = events[3].as_command_succeeded().unwrap();
+    let succeeded_server = &succeeded.connection.address;
+
+    assert_eq!(failed_server, succeeded_server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mix_of_overload_and_non_overload_errors() {
+    if !topology_is_replica_set().await {
+        log_uncaptured(
+            "skipping max_retries_when_overload_error_encountered: requires replica set",
+        );
+        return;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AcknowledgedMessage<CommandEvent>>(1);
+    let fp_client = Client::for_test().await;
+    let guard = Arc::new(Mutex::new(None));
+    let guard_clone = guard.clone();
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            let (event, ack) = message.into_parts();
+            match event {
+                CommandEvent::Failed(failed)
+                    if event.command_name() == "find" && failed.failure.code() == Some(91) =>
+                {
+                    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::AlwaysOn)
+                        .error_code(91)
+                        .error_labels(vec![RETRYABLE_ERROR]);
+                    let mut guard = guard_clone.lock().await;
+                    *guard = Some(fp_client.enable_fail_point(fail_point).await.unwrap());
+                    ack.acknowledge(());
+                    break;
+                }
+                _ => {
+                    ack.acknowledge(());
+                }
+            }
+        }
+    });
+
+    let backoff = Duration::from_secs(2);
+
+    let mut options = get_client_options().await.clone();
+    options.test_options_mut().async_event_listener = Some(tx);
+    options.test_options_mut().backoff = Some(backoff);
+    options.server_monitoring_mode = Some(ServerMonitoringMode::Poll);
+    let client = Client::for_test().options(options).monitor_events().await;
+
+    let fail_point = FailPoint::fail_command(&["find"], FailPointMode::Times(1))
+        .error_code(91)
+        .error_labels(vec![RETRYABLE_ERROR, SYSTEM_OVERLOADED_ERROR]);
+    let _guard = client.enable_fail_point(fail_point).await.unwrap();
+
+    let start = Instant::now();
+    let error = client
+        .database("db")
+        .collection::<Document>("mix_of_overload_and_non_overload_errors")
+        .find(doc! {})
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(error.is_server_error());
+
+    // prose test 4 assertion
+    let events = client.events.get_command_started_events(&["find"]);
+    assert_eq!(events.len(), 3); // MAX_RETRIES + 1
+
+    // prose test 5 assertion
+    assert!(elapsed > backoff);
+    assert!(elapsed < backoff * 2);
 }

@@ -6,8 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::bson::doc;
+use crate::{bson::doc, sdam::topology::TopologyShutdown};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     description::server::{ServerDescription, TopologyVersion},
@@ -27,7 +28,7 @@ use crate::{
     },
     hello::{hello_command, run_hello, AwaitableHelloOptions, HelloReply},
     options::{ClientOptions, ServerAddress},
-    runtime::{self, stream::DEFAULT_CONNECT_TIMEOUT, WorkerHandle, WorkerHandleListener},
+    runtime::{self, WorkerHandle, WorkerHandleListener},
 };
 
 fn next_monitoring_connection_id() -> u32 {
@@ -66,9 +67,12 @@ pub(crate) struct Monitor {
     /// been removed from the topology and no longer needs to be monitored and to receive
     /// cancellation requests.
     request_receiver: MonitorRequestReceiver,
+
+    shutdown: TopologyShutdown,
 }
 
 impl Monitor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         address: ServerAddress,
         topology_updater: TopologyUpdater,
@@ -77,12 +81,14 @@ impl Monitor {
         manager_receiver: MonitorRequestReceiver,
         client_options: ClientOptions,
         connection_establisher: ConnectionEstablisher,
+        shutdown: TopologyShutdown,
     ) {
         let (rtt_monitor, rtt_monitor_handle) = RttMonitor::new(
             address.clone(),
             topology_watcher.clone(),
             connection_establisher.clone(),
             client_options.clone(),
+            shutdown.clone(),
         );
         let allow_streaming = match client_options
             .server_monitoring_mode
@@ -106,9 +112,10 @@ impl Monitor {
             connection: None,
             allow_streaming,
             topology_version: None,
+            shutdown: shutdown.clone(),
         };
 
-        runtime::spawn(monitor.execute());
+        runtime::spawn(shutdown.tasks.track_future(monitor.execute()));
     }
 
     async fn execute(mut self) {
@@ -119,7 +126,12 @@ impl Monitor {
 
             if self.topology_version.is_some() && self.allow_streaming {
                 if let Some(rtt_monitor) = self.pending_rtt_monitor.take() {
-                    runtime::spawn(rtt_monitor.execute());
+                    runtime::spawn(
+                        self.shutdown
+                            .tasks
+                            .clone()
+                            .track_future(rtt_monitor.execute()),
+                    );
                 }
             }
 
@@ -132,8 +144,9 @@ impl Monitor {
             if self.topology_version.is_none() || !check_succeeded || !self.allow_streaming {
                 self.request_receiver
                     .wait_for_check_request(
-                        self.client_options.min_heartbeat_frequency(),
+                        MIN_HEARTBEAT_FREQUENCY,
                         heartbeat_frequency,
+                        self.shutdown.token.clone(),
                     )
                     .await;
             }
@@ -208,18 +221,15 @@ impl Monitor {
         });
 
         let heartbeat_frequency = self.heartbeat_frequency();
-        let timeout = if self.connect_timeout().is_zero() {
-            // If connectTimeoutMS = 0, then the socket timeout for monitoring is unlimited.
-            Duration::MAX
-        } else if self.topology_version.is_some() {
+        let timeout = if self.topology_version.is_some() {
             // For streaming responses, use connectTimeoutMS + heartbeatFrequencyMS for socket
             // timeout.
             heartbeat_frequency
-                .checked_add(self.connect_timeout())
+                .checked_add(self.client_options.connect_timeout())
                 .unwrap_or(Duration::MAX)
         } else {
             // Otherwise, just use connectTimeoutMS.
-            self.connect_timeout()
+            self.client_options.connect_timeout()
         };
 
         let execute_hello = async {
@@ -362,12 +372,6 @@ impl Monitor {
         }
     }
 
-    fn connect_timeout(&self) -> Duration {
-        self.client_options
-            .connect_timeout
-            .unwrap_or(DEFAULT_CONNECT_TIMEOUT)
-    }
-
     fn heartbeat_frequency(&self) -> Duration {
         self.client_options
             .heartbeat_freq
@@ -385,6 +389,7 @@ struct RttMonitor {
     address: ServerAddress,
     client_options: ClientOptions,
     connection_establisher: ConnectionEstablisher,
+    shutdown: TopologyShutdown,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -413,6 +418,7 @@ impl RttMonitor {
         topology: TopologyWatcher,
         connection_establisher: ConnectionEstablisher,
         client_options: ClientOptions,
+        shutdown: TopologyShutdown,
     ) -> (Self, RttMonitorHandle) {
         let (sender, rtt_receiver) = watch::channel(RttInfo { average: None });
         let sender = Arc::new(sender);
@@ -424,6 +430,7 @@ impl RttMonitor {
             client_options,
             connection_establisher,
             sender: sender.clone(),
+            shutdown,
         };
 
         let handle = RttMonitorHandle {
@@ -437,10 +444,7 @@ impl RttMonitor {
         // keep executing until either the topology is closed or server monitor is done (i.e. the
         // sender is closed)
         while self.topology.is_alive() && !self.sender.is_closed() {
-            let timeout = self
-                .client_options
-                .connect_timeout
-                .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+            let timeout = self.client_options.connect_timeout();
 
             let perform_check = async {
                 match self.connection {
@@ -488,12 +492,15 @@ impl RttMonitor {
                 // responsible for resetting the average RTT."
             }
 
-            tokio::time::sleep(
+            let sleep = tokio::time::sleep(
                 self.client_options
                     .heartbeat_freq
                     .unwrap_or(DEFAULT_HEARTBEAT_FREQUENCY),
-            )
-            .await;
+            );
+            tokio::select! {
+                _ = self.shutdown.token.cancelled() => (),
+                _ = sleep => (),
+            }
         }
     }
 }
@@ -646,7 +653,12 @@ impl MonitorRequestReceiver {
     ///
     /// The `delay` parameter indicates how long this method should wait before listening to
     /// requests. The time spent in the delay counts toward the provided timeout.
-    async fn wait_for_check_request(&mut self, delay: Duration, timeout: Duration) {
+    async fn wait_for_check_request(
+        &mut self,
+        delay: Duration,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) {
         let _ = runtime::timeout(timeout, async {
             let wait_for_check_request = async {
                 tokio::time::sleep(delay).await;
@@ -657,6 +669,7 @@ impl MonitorRequestReceiver {
             tokio::pin!(wait_for_check_request);
 
             tokio::select! {
+                _ = cancel.cancelled() => (),
                 _ = self.individual_check_request_receiver.changed() => (),
                 _ = &mut wait_for_check_request => (),
                 // Don't continue waiting after server has been removed from the topology.

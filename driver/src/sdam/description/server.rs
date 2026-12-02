@@ -13,9 +13,9 @@ use crate::{
     serde_util,
 };
 
-const DRIVER_MIN_DB_VERSION: &str = "4.2";
-const DRIVER_MIN_WIRE_VERSION: i32 = 8;
-const DRIVER_MAX_WIRE_VERSION: i32 = 25;
+const DRIVER_MIN_DB_VERSION: &str = "4.4";
+const DRIVER_MIN_WIRE_VERSION: i32 = 9;
+const DRIVER_MAX_WIRE_VERSION: i32 = 29;
 
 /// Enum representing the possible types of servers that the driver can connect to.
 #[derive(Debug, Deserialize, Clone, Copy, Eq, PartialEq, Serialize, Default)]
@@ -357,7 +357,7 @@ impl ServerDescription {
     }
 
     pub(crate) fn invalid_me(&self) -> Result<bool> {
-        if let Some(ref reply) = self.reply.as_ref().map_err(Clone::clone)? {
+        if let Some(reply) = self.reply.as_ref().map_err(Clone::clone)? {
             if let Some(ref me) = reply.command_response.me {
                 return Ok(self.address != ServerAddress::parse(me)?);
             }
@@ -453,7 +453,7 @@ impl ServerDescription {
         }
 
         let reply = match self.reply.as_ref() {
-            Ok(Some(ref reply)) => reply,
+            Ok(Some(reply)) => reply,
             _ => return false,
         };
 

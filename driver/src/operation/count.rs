@@ -1,4 +1,9 @@
-use crate::{bson::rawdoc, options::SelectionCriteria, Collection};
+use crate::{
+    bson::rawdoc,
+    operation::{Base, OperationImpl},
+    options::{ClientOptions, SelectionCriteria},
+    Collection,
+};
 use serde::Deserialize;
 
 use crate::{
@@ -7,10 +12,10 @@ use crate::{
     cmap::{Command, RawCommandResponse, StreamDescription},
     coll::options::EstimatedDocumentCountOptions,
     error::{Error, Result},
-    operation::{OperationWithDefaults, Retryability},
+    operation::{BaseOperation, Retryability},
 };
 
-use super::{append_options_to_raw_document, ExecutionContext};
+use super::{append_options_to_raw_document, ResponseContext};
 
 pub(crate) struct Count {
     target: Collection<Document>,
@@ -26,7 +31,7 @@ impl Count {
     }
 }
 
-impl OperationWithDefaults for Count {
+impl BaseOperation for Count {
     type O = u64;
 
     const NAME: &'static CStr = cstr!("count");
@@ -44,7 +49,7 @@ impl OperationWithDefaults for Count {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         let response_body: ResponseBody = response.body()?;
         Ok(response_body.n)
@@ -72,8 +77,8 @@ impl OperationWithDefaults for Count {
             .into()
     }
 
-    fn retryability(&self) -> Retryability {
-        Retryability::Read
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        Retryability::read(options)
     }
 
     fn target(&self) -> super::OperationTarget {
@@ -82,6 +87,10 @@ impl OperationWithDefaults for Count {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for Count {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

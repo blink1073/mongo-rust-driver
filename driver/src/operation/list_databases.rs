@@ -1,4 +1,4 @@
-use crate::{bson::rawdoc, Client};
+use crate::{bson::rawdoc, options::ClientOptions, Client};
 use serde::Deserialize;
 
 use crate::{
@@ -7,11 +7,11 @@ use crate::{
     cmap::{Command, RawCommandResponse, StreamDescription},
     db::options::ListDatabasesOptions,
     error::Result,
-    operation::{OperationWithDefaults, Retryability},
+    operation::{Base, BaseOperation, OperationImpl, Retryability},
     selection_criteria::{ReadPreference, SelectionCriteria},
 };
 
-use super::{append_options_to_raw_document, ExecutionContext};
+use super::{append_options_to_raw_document, ResponseContext};
 
 #[derive(Debug)]
 pub(crate) struct ListDatabases {
@@ -30,7 +30,7 @@ impl ListDatabases {
     }
 }
 
-impl OperationWithDefaults for ListDatabases {
+impl BaseOperation for ListDatabases {
     type O = Vec<RawDocumentBuf>;
 
     const NAME: &'static CStr = cstr!("listDatabases");
@@ -49,7 +49,7 @@ impl OperationWithDefaults for ListDatabases {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         let response: Response = response.body()?;
         Ok(response.databases)
@@ -59,8 +59,8 @@ impl OperationWithDefaults for ListDatabases {
         super::Feature::Set(&SelectionCriteria::ReadPreference(ReadPreference::Primary))
     }
 
-    fn retryability(&self) -> Retryability {
-        Retryability::Read
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        Retryability::read(options)
     }
 
     fn target(&self) -> super::OperationTarget {
@@ -69,6 +69,10 @@ impl OperationWithDefaults for ListDatabases {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for ListDatabases {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

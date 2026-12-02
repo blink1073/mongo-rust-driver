@@ -52,9 +52,9 @@ unsafe fn parse_distinct_options(
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::coll::options::DistinctOptions> {
     let mut options = crate::coll::options::DistinctOptions::default();
-    options.read_concern = ctx.read_concern();
+    options.read_concern = ctx.read_concern()?;
     options.selection_criteria = ctx
-        .read_preference()
+        .read_preference()?
         .map(crate::options::SelectionCriteria::ReadPreference);
 
     if opts.is_null() {
@@ -94,7 +94,7 @@ unsafe fn parse_distinct_options(
 /// - `filter` may be null (considers all documents) or a valid BSON document pointer
 /// - `opts` may be null (use defaults)
 /// - `ctx` may be null (no session/read concern)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_distinct(
     client: *mut MongoClient,
     ctx: *const OperationContext,

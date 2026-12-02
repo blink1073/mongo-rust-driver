@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::{
+    dispatch::Dispatcher,
     error::Error,
     event::{build_command_event_handler, MongoCommandEventHandler},
     runtime::acquire_runtime,
@@ -44,6 +45,7 @@ use super::utils::parse_compressors;
 pub struct MongoClient {
     pub(super) client: Client,
     pub(super) runtime: Arc<Runtime>,
+    pub(super) dispatcher: Option<Dispatcher>,
 }
 
 /// Create a new MongoClient. Returns pointer on success, null on error.
@@ -59,7 +61,7 @@ pub struct MongoClient {
 ///
 /// If the function returns null and `error_out` is not null, `*error_out` will be set to
 /// a pointer to an Error that must be freed with `error_free()`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_client_new(
     connection_settings: *const ConnectionSettings,
     auth_settings: *const AuthSettings,
@@ -83,7 +85,11 @@ pub unsafe extern "C" fn mongo_client_new(
 
             match Client::with_options(options) {
                 Ok(client) => {
-                    let inner = MongoClient { client, runtime };
+                    let inner = MongoClient {
+                        client,
+                        runtime,
+                        dispatcher: None,
+                    };
                     Box::into_raw(Box::new(inner)) as *mut MongoClient
                 }
                 Err(e) => {
@@ -128,7 +134,7 @@ pub type DestroyCallback = extern "C" fn(userdata: *mut c_void);
 /// - `client` must not be used after this call
 /// - This function must only be called once per client
 /// - `callback` must be a valid function pointer that remains valid until invoked
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_client_destroy(
     client: *mut MongoClient,
     callback: DestroyCallback,
@@ -142,6 +148,7 @@ pub unsafe extern "C" fn mongo_client_destroy(
     let MongoClient {
         client: rust_client,
         runtime,
+        ..
     } = *Box::from_raw(client);
 
     // We need the runtime to stay alive until the shutdown task completes and the callback

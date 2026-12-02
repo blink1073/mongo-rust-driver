@@ -21,12 +21,12 @@ use super::{conn::pooled::PooledConnection, manager::PoolManager};
 use crate::{
     bson::oid::ObjectId,
     cmap::PoolGeneration,
-    error::{load_balanced_mode_mismatch, Error, ErrorKind, Result},
+    error::{load_balanced_mode_mismatch, Error, ErrorKind, Redact, Result},
     event::cmap::{CmapEventEmitter, ConnectionCreatedEvent},
     options::ServerAddress,
     runtime::AsyncStream,
 };
-pub(crate) use command::{Command, RawCommandResponse};
+pub(crate) use command::{Command, RawCommandResponse, WriteErrorBody};
 pub(crate) use stream_description::StreamDescription;
 
 #[cfg(any(
@@ -132,7 +132,14 @@ impl Connection {
 
     pub(crate) fn take(&mut self) -> Self {
         Self {
-            stream: std::mem::replace(&mut self.stream, BufStream::new(AsyncStream::Null)),
+            // The placeholder left behind is never read from or written to, so give it
+            // minimal buffers instead of `BufStream::new`'s default 8 KiB read + 8 KiB write
+            // buffers. The read capacity is 1 rather than 0 because newer tokio versions
+            // reject a zero-capacity `BufReader`.
+            stream: std::mem::replace(
+                &mut self.stream,
+                BufStream::with_capacity(1, 0, AsyncStream::Null),
+            ),
             stream_description: self.stream_description.take(),
             address: self.address.clone(),
             id: self.id,
@@ -192,7 +199,7 @@ impl Connection {
                 let error: Error = ErrorKind::ConnectionPoolCleared {
                     message: format!(
                         "Connection to {} interrupted due to server monitor timeout",
-                        self.address,
+                        Redact(&self.address),
                     )
                 }.into();
                 self.error = Some(error.clone());
@@ -216,7 +223,7 @@ impl Connection {
         if self.more_to_come {
             return Err(Error::internal(format!(
                 "attempted to send a new message to {} but moreToCome bit was set",
-                self.address()
+                Redact(self.address())
             )));
         }
 
@@ -276,7 +283,7 @@ impl Connection {
         if !self.more_to_come {
             return Err(Error::internal(format!(
                 "attempted to stream response from connection to {} but moreToCome bit was not set",
-                self.address()
+                Redact(self.address())
             )));
         }
 
@@ -378,7 +385,7 @@ pub(crate) enum ConnectionGeneration {
 impl ConnectionGeneration {
     pub(crate) fn service_id(self) -> Option<ObjectId> {
         match self {
-            ConnectionGeneration::LoadBalanced(Some(gen)) => Some(gen.service_id),
+            ConnectionGeneration::LoadBalanced(Some(generation)) => Some(generation.service_id),
             _ => None,
         }
     }
@@ -402,8 +409,8 @@ impl ConnectionGeneration {
 }
 
 impl From<LoadBalancedGeneration> for ConnectionGeneration {
-    fn from(gen: LoadBalancedGeneration) -> Self {
-        ConnectionGeneration::LoadBalanced(Some(gen))
+    fn from(generation: LoadBalancedGeneration) -> Self {
+        ConnectionGeneration::LoadBalanced(Some(generation))
     }
 }
 

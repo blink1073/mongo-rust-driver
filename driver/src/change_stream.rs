@@ -1,4 +1,5 @@
 //! Contains the functionality for change streams.
+pub(crate) mod common;
 pub mod event;
 pub(crate) mod options;
 pub mod session;
@@ -6,32 +7,24 @@ pub mod session;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::{
-    future::Future,
+    fmt::Debug,
     pin::Pin,
     task::{Context, Poll},
 };
 
-#[cfg(test)]
-use crate::bson::RawDocumentBuf;
-use crate::{
-    bson::{Document, Timestamp},
-    operation::OperationTarget,
-};
-use derive_where::derive_where;
-use futures_core::{future::BoxFuture, Stream};
+use futures_core::Stream;
+use futures_util::FutureExt;
 use serde::de::DeserializeOwned;
 #[cfg(test)]
 use tokio::sync::oneshot;
 
-#[cfg(feature = "bson-3")]
-use crate::bson_compat::RawBsonRefExt as _;
 use crate::{
-    change_stream::event::{ChangeStreamEvent, ResumeToken},
-    cursor::{stream_poll_next, BatchValue, CursorStream, NextInBatchFuture},
-    error::{ErrorKind, Result},
-    ClientSession,
+    change_stream::event::ResumeToken,
+    cursor::poll_state::{poll_panic, PollState},
+    error::Result,
     Cursor,
 };
+use common::{ChangeStreamData, WatchArgs};
 
 /// A `ChangeStream` streams the ongoing changes of its associated collection, database or
 /// deployment. `ChangeStream` instances should be created with method `watch` against the relevant
@@ -43,7 +36,7 @@ use crate::{
 /// errors, such as transient network failures. It can also be done manually by passing
 /// a [`ResumeToken`] retrieved from a past event into either the
 /// [`resume_after`](crate::action::Watch::resume_after) or
-/// [`start_after`](crate::action::Watch::start_after) (4.2+) options used to create the
+/// [`start_after`](crate::action::Watch::start_after) options used to create the
 /// `ChangeStream`. Issuing a raw change stream aggregation is discouraged unless users wish to
 /// explicitly opt out of resumability.
 ///
@@ -78,36 +71,26 @@ use crate::{
 ///
 /// See the documentation [here](https://www.mongodb.com/docs/manual/changeStreams) for more
 /// details. Also see the documentation on [usage recommendations](https://www.mongodb.com/docs/manual/administration/change-streams-production-recommendations/).
-#[derive_where(Debug)]
 pub struct ChangeStream<T>
 where
     T: DeserializeOwned,
 {
-    /// The cursor to iterate over event instances.
-    cursor: Cursor<T>,
+    inner: ChangeStreamState<T>,
+}
 
-    /// Arguments to `watch` that created this change stream.
-    args: WatchArgs,
-
-    /// Dynamic information associated with this change stream.
-    data: ChangeStreamData,
-
-    /// A pending future for a resume.
-    #[derive_where(skip)]
-    pending_resume: Option<BoxFuture<'static, Result<ChangeStream<T>>>>,
+impl<T: DeserializeOwned> Debug for ChangeStream<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeStream").finish()
+    }
 }
 
 impl<T> ChangeStream<T>
 where
     T: DeserializeOwned,
 {
-    pub(crate) fn new(cursor: Cursor<T>, args: WatchArgs, data: ChangeStreamData) -> Self {
-        let pending_resume: Option<BoxFuture<'static, Result<ChangeStream<T>>>> = None;
+    pub(crate) fn new(cursor: Cursor<()>, args: WatchArgs, data: ChangeStreamData) -> Self {
         Self {
-            cursor,
-            args,
-            data,
-            pending_resume,
+            inner: PollState::new(Box::new(CursorWrapper::new(cursor, args, data))),
         }
     }
 
@@ -118,22 +101,19 @@ where
     /// [here](https://www.mongodb.com/docs/manual/changeStreams/#change-stream-resume-token) for more
     /// information on change stream resume tokens.
     pub fn resume_token(&self) -> Option<ResumeToken> {
-        self.data.resume_token.clone()
+        poll_panic!(self.inner.state()).data.resume_token.clone()
     }
 
     /// Update the type streamed values will be parsed as.
     pub fn with_type<D: DeserializeOwned>(self) -> ChangeStream<D> {
         ChangeStream {
-            cursor: self.cursor.with_type(),
-            args: self.args,
-            data: self.data,
-            pending_resume: None,
+            inner: PollState::new(poll_panic!(self.inner.into_state())),
         }
     }
 
     /// Returns whether the change stream will continue to receive events.
     pub fn is_alive(&self) -> bool {
-        !self.cursor.is_exhausted()
+        !poll_panic!(self.inner.state().and_then(|state| state.cursor.raw())).is_exhausted()
     }
 
     /// Retrieves the next result from the change stream, if any.
@@ -161,154 +141,32 @@ where
     /// # }
     /// ```
     pub async fn next_if_any(&mut self) -> Result<Option<T>> {
-        Ok(match NextInBatchFuture::new(self).await? {
-            BatchValue::Some { doc, .. } => {
-                Some(crate::bson_compat::deserialize_from_slice(doc.as_bytes())?)
-            }
-            BatchValue::Empty | BatchValue::Exhausted => None,
-        })
+        Ok(self
+            .inner
+            .state_mut()?
+            .next_if_any(&mut ())
+            .await?
+            .into_option())
     }
 
     #[cfg(test)]
-    pub(crate) fn set_kill_watcher(&mut self, tx: oneshot::Sender<()>) {
-        self.cursor.set_kill_watcher(tx);
+    pub(crate) fn set_kill_watcher(&mut self, tx: oneshot::Sender<()>) -> Result<()> {
+        self.inner
+            .state_mut()?
+            .cursor
+            .raw_mut()?
+            .set_kill_watcher(tx);
+        Ok(())
     }
 
     #[cfg(test)]
-    pub(crate) fn current_batch(&self) -> &VecDeque<RawDocumentBuf> {
-        self.cursor.current_batch()
+    pub(crate) fn current_batch(&self) -> Result<&VecDeque<crate::bson::RawDocumentBuf>> {
+        self.inner.state()?.cursor.batch()
     }
 
     #[cfg(test)]
-    pub(crate) fn client(&self) -> &crate::Client {
-        self.cursor.client()
-    }
-}
-
-/// Arguments passed to a `watch` method, captured to allow resume.
-#[derive(Debug, Clone)]
-pub(crate) struct WatchArgs {
-    /// The pipeline of stages to append to an initial `$changeStream` stage.
-    pub(crate) pipeline: Vec<Document>,
-
-    /// The original target of the change stream.
-    pub(crate) target: OperationTarget,
-
-    /// The options provided to the initial `$changeStream` stage.
-    pub(crate) options: Option<options::ChangeStreamOptions>,
-}
-
-/// Dynamic change stream data needed for resume.
-#[derive(Debug, Default)]
-pub(crate) struct ChangeStreamData {
-    /// The `operationTime` returned by the initial `aggregate` command.
-    pub(crate) initial_operation_time: Option<Timestamp>,
-
-    /// The cached resume token.
-    pub(crate) resume_token: Option<ResumeToken>,
-
-    /// Whether or not the change stream has attempted a resume, used to attempt a resume only
-    /// once.
-    pub(crate) resume_attempted: bool,
-
-    /// Whether or not the change stream has returned a document, used to update resume token
-    /// during an automatic resume.
-    pub(crate) document_returned: bool,
-
-    /// The implicit session used to create the original cursor.
-    pub(crate) implicit_session: Option<ClientSession>,
-}
-
-impl ChangeStreamData {
-    fn take(&mut self) -> Self {
-        Self {
-            initial_operation_time: self.initial_operation_time,
-            resume_token: self.resume_token.clone(),
-            resume_attempted: self.resume_attempted,
-            document_returned: self.document_returned,
-            implicit_session: self.implicit_session.take(),
-        }
-    }
-}
-
-fn get_resume_token(
-    batch_value: &BatchValue,
-    batch_token: Option<&ResumeToken>,
-) -> Result<Option<ResumeToken>> {
-    Ok(match batch_value {
-        BatchValue::Some { doc, is_last } => {
-            let doc_token = match doc.get("_id")? {
-                Some(val) => ResumeToken(val.to_raw_bson()),
-                None => return Err(ErrorKind::MissingResumeToken.into()),
-            };
-            if *is_last && batch_token.is_some() {
-                batch_token.cloned()
-            } else {
-                Some(doc_token)
-            }
-        }
-        BatchValue::Empty => batch_token.cloned(),
-        _ => None,
-    })
-}
-
-impl<T> CursorStream for ChangeStream<T>
-where
-    T: DeserializeOwned,
-{
-    fn poll_next_in_batch(&mut self, cx: &mut Context<'_>) -> Poll<Result<BatchValue>> {
-        loop {
-            if let Some(mut pending) = self.pending_resume.take() {
-                match Pin::new(&mut pending).poll(cx) {
-                    Poll::Pending => {
-                        self.pending_resume = Some(pending);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Ok(new_stream)) => {
-                        // Ensure that the old cursor is killed on the server selected for the new
-                        // one.
-                        self.cursor
-                            .set_drop_address(new_stream.cursor.address().clone());
-                        self.cursor = new_stream.cursor;
-                        self.args = new_stream.args;
-                        // After a successful resume, another resume must be allowed.
-                        self.data.resume_attempted = false;
-                        continue;
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                }
-            }
-            let out = self.cursor.poll_next_in_batch(cx);
-            match &out {
-                Poll::Ready(Ok(bv)) => {
-                    if let Some(token) =
-                        get_resume_token(bv, self.cursor.post_batch_resume_token())?
-                    {
-                        self.data.resume_token = Some(token);
-                    }
-                    if matches!(bv, BatchValue::Some { .. }) {
-                        self.data.document_returned = true;
-                    }
-                }
-                Poll::Ready(Err(e)) if e.is_resumable() && !self.data.resume_attempted => {
-                    self.data.resume_attempted = true;
-                    let client = self.cursor.client().clone();
-                    let args = self.args.clone();
-                    let mut data = self.data.take();
-                    data.implicit_session = self.cursor.take_implicit_session();
-                    self.pending_resume = Some(Box::pin(async move {
-                        let new_stream: Result<ChangeStream<ChangeStreamEvent<()>>> = client
-                            .execute_watch(args.pipeline, args.options, args.target, Some(data))
-                            .await;
-                        new_stream.map(|cs| cs.with_type::<T>())
-                    }));
-                    // Iterate the loop so the new future gets polled and can register wakers.
-                    continue;
-                }
-                _ => {}
-            }
-            return out;
-        }
+    pub(crate) fn client(&self) -> Result<&crate::Client> {
+        Ok(self.inner.state()?.cursor.raw()?.client())
     }
 }
 
@@ -319,6 +177,65 @@ where
     type Item = Result<T>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        stream_poll_next(Pin::into_inner(self), cx)
+        self.get_mut().inner.poll_next_step(
+            cx,
+            |mut state| {
+                async move {
+                    let out = state.next_event(&mut ()).await;
+                    (state, out)
+                }
+                .boxed()
+            },
+            |_, out| out.transpose(),
+        )
+    }
+}
+
+type CursorWrapper = common::CursorWrapper<Cursor<()>>;
+
+type ChangeStreamState<T> = PollState<'static, Box<CursorWrapper>, Result<Option<T>>>;
+
+impl common::InnerCursor for Cursor<()> {
+    type Session = ();
+
+    async fn try_advance(
+        &mut self,
+        _session: &mut Self::Session,
+    ) -> Result<crate::cursor::stream::AdvanceResult> {
+        self.try_advance().await
+    }
+
+    fn get_resume_token(&self) -> Result<Option<ResumeToken>> {
+        common::get_resume_token(self.batch()?, self.raw()?.post_batch_resume_token())
+    }
+
+    fn current(&self) -> &crate::bson::RawDocument {
+        self.current()
+    }
+
+    async fn execute_watch(
+        &mut self,
+        args: WatchArgs,
+        mut data: ChangeStreamData,
+        _session: &mut Self::Session,
+    ) -> Result<(Self, WatchArgs)> {
+        data.implicit_session = self.raw_mut()?.take_implicit_session();
+        let client = self.raw()?.client().clone();
+        let new_stream: ChangeStream<event::ChangeStreamEvent<()>> = client
+            .execute_watch(args.pipeline, args.options, args.target, Some(data))
+            .await?;
+        let new_wrapper = new_stream.inner.into_state()?;
+        Ok((new_wrapper.cursor, new_wrapper.args))
+    }
+
+    fn prep_drop(&mut self, from: &Self) -> Result<()> {
+        let raw = self.raw_mut()?;
+        raw.set_drop_address(from.raw()?.address().clone());
+        #[cfg(feature = "opentelemetry")]
+        {
+            raw.disable_drop_op_span();
+        }
+
+        Ok(())
     }
 }

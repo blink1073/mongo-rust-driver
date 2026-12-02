@@ -5,7 +5,6 @@ pub(crate) mod state_machine;
 
 use std::{path::Path, time::Duration};
 
-use derive_where::derive_where;
 use mongocrypt::Crypt;
 
 use crate::{
@@ -28,9 +27,7 @@ use self::state_machine::{CryptExecutor, MongocryptdOptions};
 
 use super::WeakClient;
 
-#[derive_where(Debug)]
 pub(super) struct ClientState {
-    #[derive_where(skip)]
     crypt: Crypt,
     exec: CryptExecutor,
     _internal_client: Option<Client>,
@@ -48,6 +45,8 @@ impl ClientState {
     const MONGOCRYPTD_SERVER_SELECTION_TIMEOUT: Duration = Duration::from_millis(10_000);
 
     pub(super) async fn new(client: &Client, opts: AutoEncryptionOptions) -> Result<Self> {
+        opts.kms_providers
+            .validate_credential_providers(&opts.credential_providers)?;
         let crypt = Self::make_crypt(&opts)?;
         let mongocryptd_opts = Self::make_mongocryptd_opts(&opts, &crypt)?;
         let aux_clients = Self::make_aux_clients(client, &opts)?;
@@ -76,6 +75,8 @@ impl ClientState {
             client.options().socks5_proxy.clone(),
             #[cfg(not(feature = "socks5-proxy"))]
             None,
+            opts.kms_connect_callback.clone(),
+            opts.credential_providers.clone(),
         )
         .await?;
 

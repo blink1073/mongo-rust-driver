@@ -19,7 +19,9 @@ fi
 
 for arg; do
   if [ $arg == "rust" ]; then
-    curl https://sh.rustup.rs -sSf | sh -s -- -y --no-modify-path $DEFAULT_HOST_OPTIONS
+    #RUSTUP_URL="https://sh.rustup.rs"
+    RUSTUP_URL="https://raw.githubusercontent.com/rust-lang/rustup/refs/heads/main/rustup-init.sh"
+    curl "${RUSTUP_URL}" -sSf | sh -s -- -y --no-modify-path $DEFAULT_HOST_OPTIONS
 
     # Cygwin has a bug with reporting symlink paths that breaks rustup; see 
     # https://github.com/rust-lang/rustup/issues/4239.  This works around it by replacing the
@@ -34,7 +36,7 @@ for arg; do
     echo 'export PATH="$PATH:${CARGO_HOME}/bin"' >>${CARGO_HOME}/env
     
     source .evergreen/env.sh
-    rustup toolchain install nightly -c rustfmt
+    rustup toolchain install ${RUSTFMT_VERSION} -c rustfmt
   elif [ $arg == "junit-dependencies" ]; then
     source ${CARGO_HOME}/env
 
@@ -48,14 +50,22 @@ for arg; do
   elif [ $arg == "libmongocrypt" ]; then
     mkdir ${PROJECT_DIRECTORY}/libmongocrypt
     cd ${PROJECT_DIRECTORY}/libmongocrypt
-    curl -sSfO https://s3.amazonaws.com/mciuploads/libmongocrypt/all/master/latest/libmongocrypt-all.tar.gz
-    tar xzf libmongocrypt-all.tar.gz
-    if [ "Windows_NT" == "$OS" ]; then
-      chmod +x ${MONGOCRYPT_LIB_DIR}/../bin/*.dll
-    fi
+
+    LIBMONGOCRYPT_TAG="1.21.1"
+    git clone https://github.com/mongodb/libmongocrypt --depth=1 --branch $LIBMONGOCRYPT_TAG
+
+    #mkdir libmongocrypt
+    #pushd libmongocrypt
+    #git init
+    #git remote add origin https://github.com/mongodb/libmongocrypt
+    #git fetch origin c2f80a7153da3537fe32916eef8ff1d4cc08bc67 --depth=1
+    #git reset --hard FETCH_HEAD
+    #popd
+
+    ./libmongocrypt/.evergreen/compile.sh
   elif [ $arg == "cargo-lambda" ]; then
     source ${CARGO_HOME}/env
-    cargo install cargo-binstall
+    cargo install cargo-binstall --locked
     cargo binstall cargo-lambda -y
   else
     echo Missing/unknown install option: "$arg"

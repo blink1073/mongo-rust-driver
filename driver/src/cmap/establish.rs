@@ -13,7 +13,7 @@ use crate::{
     hello::HelloReply,
     options::Socks5Proxy,
     runtime,
-    runtime::{stream::DEFAULT_CONNECT_TIMEOUT, AsyncStream, TlsConfig},
+    runtime::{AsyncStream, TlsConfig},
     sdam::{topology::TopologySpec, HandshakePhase},
 };
 
@@ -51,7 +51,7 @@ pub(crate) struct ConnectionEstablisher {
 pub(crate) struct EstablisherOptions {
     handshake_options: HandshakerOptions,
     tls_options: Option<TlsOptions>,
-    connect_timeout: Option<Duration>,
+    connect_timeout: Duration,
     #[allow(unused)]
     proxy: Option<Socks5Proxy>,
     #[cfg(test)]
@@ -63,7 +63,7 @@ impl From<&TopologySpec> for EstablisherOptions {
         Self {
             handshake_options: HandshakerOptions::from(spec),
             tls_options: spec.options.tls_options(),
-            connect_timeout: spec.options.connect_timeout,
+            connect_timeout: spec.options.connect_timeout(),
             #[cfg(test)]
             test_patch_reply: None,
             #[cfg(feature = "socks5-proxy")]
@@ -92,16 +92,10 @@ impl ConnectionEstablisher {
             None
         };
 
-        let connect_timeout = match options.connect_timeout {
-            Some(d) if d.is_zero() => Duration::MAX,
-            Some(d) => d,
-            None => DEFAULT_CONNECT_TIMEOUT,
-        };
-
         Ok(Self {
             handshaker,
             tls_config,
-            connect_timeout,
+            connect_timeout: options.connect_timeout,
             #[cfg(test)]
             test_patch_reply: options.test_patch_reply,
             #[cfg(feature = "socks5-proxy")]
@@ -124,7 +118,7 @@ impl ConnectionEstablisher {
         &self,
         mut pending_connection: PendingConnection,
         credential: Option<&Credential>,
-    ) -> std::result::Result<PooledConnection, EstablishError> {
+    ) -> std::result::Result<PooledConnection, Box<EstablishError>> {
         let pool_gen = pending_connection.generation.clone();
         let address = pending_connection.address.clone();
         let cancellation_receiver = pending_connection.cancellation_receiver.take();
@@ -160,7 +154,7 @@ impl ConnectionEstablisher {
                 // If the handshake succeeded and there isn't a service id, return a special error.
                 // If the handshake failed, just return the error from that instead.
                 if handshake_result.is_ok() {
-                    return Err(EstablishError::post_hello(
+                    return Err(Box::new(EstablishError::post_hello(
                         ErrorKind::IncompatibleServer {
                             message: "Driver attempted to initialize in load balancing mode, but \
                                       the server does not support this mode."
@@ -168,7 +162,7 @@ impl ConnectionEstablisher {
                         }
                         .into(),
                         connection.generation,
-                    ));
+                    )));
                 }
             }
         }

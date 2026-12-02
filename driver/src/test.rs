@@ -5,7 +5,11 @@
 #[path = "test/atlas_connectivity.rs"]
 mod atlas_connectivity_skip_ci; // requires Atlas URI environment variables set
 mod atlas_search;
+#[cfg(feature = "dns-resolver")]
+#[path = "test/atlas_sfp.rs"]
+mod atlas_sfp_skip_ci; // requires SFP environment variables set
 mod auth;
+mod bson_util;
 mod bulk_write;
 mod change_stream;
 mod client;
@@ -34,7 +38,7 @@ pub(crate) mod util;
 #[cfg(feature = "in-use-encryption")]
 pub(crate) use self::csfle_skip_local as csfle;
 pub(crate) use self::{
-    spec::{run_spec_test, Serverless, Topology},
+    spec::{run_spec_test, Dsc, Serverless, Topology},
     util::{
         assert_matches,
         eq_matches,
@@ -141,6 +145,7 @@ async fn get_test_client_metadata() -> &'static TestClientMetadata {
 // Utility functions to check server version requirements. All but server_version_matches ignore
 // the server's patch version; specify a requirement string to server_version_matches for a
 // patch-sensitive comparison.
+#[expect(dead_code)]
 pub(crate) async fn server_version_eq(major: u64, minor: u64) -> bool {
     let server_version = &get_test_client_metadata().await.server_version;
     server_version.major == major && server_version.minor == minor
@@ -158,6 +163,7 @@ pub(crate) async fn server_version_lt(major: u64, minor: u64) -> bool {
     let server_version = &get_test_client_metadata().await.server_version;
     server_version.major < major || server_version.major == major && server_version.minor < minor
 }
+#[expect(dead_code)]
 pub(crate) async fn server_version_lte(major: u64, minor: u64) -> bool {
     let server_version = &get_test_client_metadata().await.server_version;
     server_version.major < major || server_version.major == major && server_version.minor <= minor
@@ -244,7 +250,7 @@ pub(crate) async fn transactions_supported() -> bool {
     topology_is_replica_set().await || topology_is_sharded().await
 }
 pub(crate) async fn fail_command_appname_initial_handshake_supported() -> bool {
-    let requirements = [">= 4.2.15, < 4.3.0", ">= 4.4.7, < 4.5.0", ">= 4.9.0"];
+    let requirements = [">= 4.4.7, < 4.5.0", ">= 4.9.0"];
     for requirement in requirements {
         if server_version_matches(requirement).await {
             return true;
@@ -284,6 +290,8 @@ pub(crate) static LOAD_BALANCED_MULTIPLE_URI: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("MULTI_MONGOS_LB_URI").ok());
 pub(crate) static OIDC_URI: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("MONGODB_URI_SINGLE").ok());
+pub(crate) static DSC: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("DSC").is_ok_and(|s| s == "true"));
 
 // conditional definitions do not work within the lazy_static! macro, so this
 // needs to be defined separately.
@@ -376,4 +384,8 @@ fn set_compressor(options: &mut ClientOptions) {
     {
         options.compressors = Some(vec![Compressor::Snappy]);
     }
+}
+
+pub(crate) fn get_var(var: &str) -> String {
+    std::env::var(var).expect(var)
 }

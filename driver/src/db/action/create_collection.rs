@@ -74,7 +74,7 @@ impl Database {
             if let Some(enc_opts_fields) = enc_opts
                 .as_ref()
                 .and_then(|eo| eo.encrypted_fields_map.as_ref())
-                .and_then(|efm| efm.get(&format!("{}", &base_ns)))
+                .and_then(|efm| efm.get(&base_ns.to_string()))
             {
                 options
                     .get_or_insert_with(Default::default)
@@ -120,6 +120,7 @@ impl Database {
         }
         for ns in crate::client::csfle::aux_collections(base_ns, enc_fields)? {
             let mut sub_opts = opts.clone();
+            sub_opts.encrypted_fields = None;
             sub_opts.clustered_index = Some(crate::db::options::ClusteredIndex {
                 key: doc! { "_id": 1 },
                 unique: true,

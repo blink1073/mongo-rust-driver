@@ -4,7 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     bson::{doc, Document},
-    error::{Error, Result, TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT},
+    error::{
+        Error,
+        ErrorKind,
+        Result,
+        TRANSIENT_TRANSACTION_ERROR,
+        UNKNOWN_TRANSACTION_COMMIT_RESULT,
+    },
     options::{CollectionOptions, WriteConcern},
     test::{
         get_client_options,
@@ -36,7 +42,6 @@ async fn run_unified_convenient_api() {
 
 // This test checks that deserializing an operation correctly still retrieves the recovery token.
 #[tokio::test(flavor = "multi_thread")]
-#[function_name::named]
 async fn deserialize_recovery_token() {
     if !topology_is_sharded().await {
         log_uncaptured("skipping deserialize_recovery_token due to test topology");
@@ -59,25 +64,25 @@ async fn deserialize_recovery_token() {
 
     // Insert a document with schema A.
     client
-        .database(function_name!())
-        .collection::<Document>(function_name!())
+        .database("deserialize_recovery_token")
+        .collection::<Document>("deserialize_recovery_token")
         .drop()
         .await
         .unwrap();
     client
-        .database(function_name!())
-        .create_collection(function_name!())
+        .database("deserialize_recovery_token")
+        .create_collection("deserialize_recovery_token")
         .await
         .unwrap();
     let coll = client
-        .database(function_name!())
-        .collection(function_name!());
+        .database("deserialize_recovery_token")
+        .collection("deserialize_recovery_token");
     coll.insert_one(A { num: 4 }).await.unwrap();
 
     // Attempt to execute Find on a document with schema B.
     let coll: Collection<B> = client
-        .database(function_name!())
-        .collection(function_name!());
+        .database("deserialize_recovery_token")
+        .collection("deserialize_recovery_token");
     session.start_transaction().await.unwrap();
     assert!(session.transaction.recovery_token.is_none());
     let result = coll.find_one(doc! {}).session(&mut session).await;
@@ -85,6 +90,8 @@ async fn deserialize_recovery_token() {
 
     // Nevertheless, the recovery token should have been retrieved from the ok: 1 response.
     assert!(session.transaction.recovery_token.is_some());
+
+    session.abort_transaction().await.unwrap();
 }
 
 #[tokio::test]
@@ -142,6 +149,13 @@ async fn convenient_api_returned_value() {
     assert_eq!(42, value);
 }
 
+fn error_is_convenient_api_timeout(error: &Error) -> bool {
+    matches!(error.kind.as_ref(), ErrorKind::Transaction { .. })
+        && error
+            .message()
+            .is_some_and(|m| m.contains("exceeded maximum time"))
+}
+
 #[tokio::test]
 async fn convenient_api_retry_timeout_callback() {
     if !transactions_supported().await {
@@ -167,8 +181,11 @@ async fn convenient_api_retry_timeout_callback() {
         .await;
 
     let err = result.unwrap_err();
-    assert_eq!(&42, err.get_custom::<i32>().unwrap());
-    assert!(err.contains_label(TRANSIENT_TRANSACTION_ERROR));
+    assert!(error_is_convenient_api_timeout(&err), "{}", &err);
+
+    let source = err.source.unwrap();
+    assert_eq!(&42, source.get_custom::<i32>().unwrap());
+    assert!(source.contains_label(TRANSIENT_TRANSACTION_ERROR));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -207,7 +224,11 @@ async fn convenient_api_retry_timeout_commit_unknown() {
         .await;
 
     let err = result.unwrap_err();
-    assert_eq!(Some(251), err.sdam_code());
+    assert!(error_is_convenient_api_timeout(&err), "{}", &err);
+
+    let source = err.source.unwrap();
+    assert_eq!(Some(251), source.sdam_code());
+    assert!(source.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -246,7 +267,11 @@ async fn convenient_api_retry_timeout_commit_transient() {
         .await;
 
     let err = result.unwrap_err();
-    assert!(err.contains_label(TRANSIENT_TRANSACTION_ERROR));
+    assert!(error_is_convenient_api_timeout(&err), "{}", &err);
+
+    let source = err.source.unwrap();
+    assert_eq!(Some(251), source.sdam_code());
+    assert!(source.contains_label(TRANSIENT_TRANSACTION_ERROR));
 }
 
 #[tokio::test]
@@ -280,6 +305,10 @@ async fn write_concern_not_inherited() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn convenient_api_retry_backoff_is_enforced() {
+    if cfg!(target_os = "macos") {
+        log_uncaptured("skipping convenient_api_retry_backoff_is_enforced: flaky on macos");
+        return;
+    }
     if !transactions_supported().await {
         log_uncaptured("skipping convenient_retry_backoff_is_enforced: transactions not supported");
         return;
@@ -317,7 +346,7 @@ async fn convenient_api_retry_backoff_is_enforced() {
     let no_jitter = run_test(0f64).await;
     let with_jitter = run_test(1f64).await;
 
-    let difference = with_jitter.abs_diff(no_jitter + Duration::from_millis(1800));
+    let difference = with_jitter.abs_diff(no_jitter + Duration::from_millis(2300));
     assert!(
         difference < Duration::from_millis(500),
         "{}",

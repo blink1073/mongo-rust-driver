@@ -10,7 +10,7 @@ use crate::{
     SearchIndexModel,
 };
 
-use super::{ExecutionContext, OperationWithDefaults};
+use super::{Base, BaseOperation, OperationImpl, ResponseContext};
 
 #[derive(Debug)]
 pub(crate) struct CreateSearchIndexes {
@@ -24,7 +24,7 @@ impl CreateSearchIndexes {
     }
 }
 
-impl OperationWithDefaults for CreateSearchIndexes {
+impl BaseOperation for CreateSearchIndexes {
     type O = Vec<String>;
     const NAME: &'static CStr = cstr!("createSearchIndexes");
 
@@ -41,7 +41,7 @@ impl OperationWithDefaults for CreateSearchIndexes {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         #[derive(Debug, Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -76,6 +76,10 @@ impl OperationWithDefaults for CreateSearchIndexes {
     type Otel = crate::otel::Witness<Self>;
 }
 
+impl OperationImpl for CreateSearchIndexes {
+    type Kind = Base;
+}
+
 #[cfg(feature = "opentelemetry")]
 impl crate::otel::OtelInfoDefaults for CreateSearchIndexes {}
 
@@ -96,7 +100,7 @@ impl UpdateSearchIndex {
     }
 }
 
-impl OperationWithDefaults for UpdateSearchIndex {
+impl BaseOperation for UpdateSearchIndex {
     type O = ();
     const NAME: &'static CStr = cstr!("updateSearchIndex");
 
@@ -118,7 +122,7 @@ impl OperationWithDefaults for UpdateSearchIndex {
     fn handle_response<'a>(
         &'a self,
         _response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         Ok(())
     }
@@ -133,6 +137,10 @@ impl OperationWithDefaults for UpdateSearchIndex {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for UpdateSearchIndex {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]
@@ -150,7 +158,7 @@ impl DropSearchIndex {
     }
 }
 
-impl OperationWithDefaults for DropSearchIndex {
+impl BaseOperation for DropSearchIndex {
     type O = ();
     const NAME: &'static CStr = cstr!("dropSearchIndex");
 
@@ -167,7 +175,7 @@ impl OperationWithDefaults for DropSearchIndex {
     fn handle_response<'a>(
         &'a self,
         _response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         Ok(())
     }
@@ -190,6 +198,10 @@ impl OperationWithDefaults for DropSearchIndex {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for DropSearchIndex {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

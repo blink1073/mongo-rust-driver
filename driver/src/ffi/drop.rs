@@ -30,7 +30,7 @@ pub type DropCallback = extern "C" fn(userdata: *mut c_void, error: *const Error
 /// - `db_name` must be a valid null-terminated C string
 /// - `callback` must be a valid function pointer
 /// - `userdata` can be any value and will be passed to the callback
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_drop_database(
     client: *mut MongoClient,
     context: *mut OperationContext,
@@ -82,7 +82,7 @@ pub unsafe extern "C" fn mongo_drop_database(
 /// - `coll_name` must be a valid null-terminated C string
 /// - `callback` must be a valid function pointer
 /// - `userdata` can be any value and will be passed to the callback
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_drop_collection(
     client: *mut MongoClient,
     context: *mut OperationContext,

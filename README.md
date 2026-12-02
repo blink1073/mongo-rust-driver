@@ -10,8 +10,8 @@ For more details, including features, runnable examples, troubleshooting resourc
 
 ### Requirements
 
-- Rust 1.83.0+ (See the [MSRV policy](#minimum-supported-rust-version-msrv-policy) for more information)
-- MongoDB 4.2+
+- Rust 1.94.1+ (See the [MSRV policy](#minimum-supported-rust-version-msrv-policy) for more information)
+- MongoDB 4.4+
 
 #### Supported Platforms
 
@@ -23,7 +23,7 @@ The driver is available on [crates.io](https://crates.io/crates/mongodb). To use
 
 ```toml
 [dependencies]
-mongodb = "3.5.0"
+mongodb = "3.10.1"
 ```
 
 Version 1 of this crate has reached end of life and will no longer be receiving any updates or bug fixes, so all users are recommended to always depend on the latest 2.x release. See the [2.0.0 release notes](https://github.com/mongodb/mongo-rust-driver/releases/tag/v2.0.0) for migration information if upgrading from a 1.x version.
@@ -34,7 +34,7 @@ The driver also provides a blocking sync API. To enable this, add the `"sync"` f
 
 ```toml
 [dependencies.mongodb]
-version = "3.5.0"
+version = "3.10.1"
 features = ["sync"]
 ```
 
@@ -45,7 +45,8 @@ features = ["sync"]
 | Feature              | Description                                                                                                                                                                                                       |
 | :------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dns-resolver`       | Enable DNS resolution to allow `mongodb+srv` URI handling. **Enabled by default.**                                                                                                                                |
-| `rustls-tls`         | Use [`rustls`](https://docs.rs/rustls/latest/rustls/) for TLS connection handling. **Enabled by default.**                                                                                                        |
+| `rustls-tls`         | Use [`rustls`](https://docs.rs/rustls/latest/rustls/) for TLS connection handling, with the [`ring`](https://docs.rs/ring/latest/ring/) crypto provider. **Enabled by default.**               
+| `rustls-tls-aws-lc`         | Use [`rustls`](https://docs.rs/rustls/latest/rustls/) for TLS connection handling, with the [`aws-lc-rs`](https://docs.rs/aws-lc-rs/latest/aws_lc_rs/) crypto provider.                                                                                                        |
 | `openssl-tls`        | Use [`openssl`](https://docs.rs/openssl/latest/openssl/) for TLS connection handling.                                                                                                                             |
 | `sync`               | Expose the synchronous API (`mongodb::sync`).                                                                                                                                                                     |
 | `aws-auth`           | Enable support for the MONGODB-AWS authentication mechanism.                                                                                                                                                      |
@@ -57,7 +58,6 @@ features = ["sync"]
 | `compat-3-0-0`       | Required for future compatibility if default features are disabled.                                                                                                                                               |
 | `azure-oidc`         | Enable support for Azure OIDC environment authentication. |
 | `gcp-oidc`           | Enable support for GCP OIDC environment authentication. |
-| `text-indexes-unstable` | Enables support for text indexes in explicit encryption. This feature is in preview and should be used for experimental workloads only. This feature is unstable and its security is not guaranteed until released as Generally Available (GA). The GA version of this feature may not be backwards compatible with the preview version. |
 | `error-backtrace`    | Capture backtraces in `Error` values.  This can be slow, memory intensive, and very verbose. |
 | `bson-3`             | Use version 3.x of the `bson` crate; for backwards compatibility, without this feature enabled `bson` 2.x is used. |
 | `socks5-proxy`       | Enable SOCKS5 proxy support. |
@@ -75,10 +75,6 @@ A simple CRUD API example using Axum and MongoDB can be found [here](https://git
 ### Rocket
 
 The Rocket web framework provides built-in support for MongoDB via the Rust driver. The documentation for the [`rocket_db_pools`](https://api.rocket.rs/v0.5/rocket_db_pools/index.html) crate contains instructions for using MongoDB with your Rocket application.
-
-## Windows DNS note
-
-On Windows, there is a known issue in the `hickory-resolver` crate, which the driver uses to perform DNS lookups, that causes severe performance degradation in resolvers that use the system configuration. Since the driver uses the system configuration by default, users are recommended to specify an alternate resolver configuration on Windows (e.g. `ResolverConfig::cloudflare()`) until that issue is resolved. This only has an effect when connecting to deployments using a `mongodb+srv` connection string.
 
 ## Warning about timeouts / cancellation
 
@@ -185,7 +181,7 @@ Commits to main are run automatically on [evergreen](https://evergreen.mongodb.c
 
 ## Minimum supported Rust version (MSRV) policy
 
-The MSRV for this crate is currently 1.83.0. Increases to the MSRV will only happen in a minor or major version release, and will be to a Rust version at least six months old.
+The MSRV for this crate is currently 1.94.1. Increases to the MSRV will only happen in a minor or major version release, and will be to a Rust version at least six months old.
 
 ## License
 

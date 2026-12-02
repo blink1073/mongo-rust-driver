@@ -1,6 +1,7 @@
 //! Support for OpenTelemetry.
 
 use std::{
+    borrow::Cow,
     future::Future,
     sync::{Arc, LazyLock},
 };
@@ -9,15 +10,16 @@ use derive_where::derive_where;
 
 use opentelemetry::{
     global::{BoxedTracer, ObjectSafeTracerProvider},
-    trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
+    trace::{Span, SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
     KeyValue,
 };
 
 use crate::{
     bson::Bson,
+    client::executor::ExecutionDetails,
     cmap::{conn::wire::Message, Command, ConnectionInfo, StreamDescription},
-    error::{ErrorKind, Result},
+    error::{Error, Result},
     operation::{Operation, OperationTarget},
     options::{ClientOptions, ServerAddress, DEFAULT_PORT},
     Client,
@@ -115,10 +117,7 @@ impl Client {
     ) -> OpSpan {
         let op = op.otel();
         if !self.options().otel_enabled() {
-            return OpSpan {
-                context: Context::current(),
-                enabled: false,
-            };
+            return OpSpan::disabled();
         }
         let span_name = format!("{} {}", op.log_name(), op_target(op));
         let mut attrs = common_attrs(op);
@@ -131,17 +130,20 @@ impl Client {
             .span_builder(span_name)
             .with_kind(SpanKind::Client)
             .with_attributes(attrs);
-        let context = if let Some(TxnSpan(txn_ctx)) =
-            session.and_then(|s| s.transaction.otel_span.as_ref())
-        {
-            txn_ctx.with_span(builder.start_with_context(self.tracer(), txn_ctx))
-        } else {
-            Context::current_with_span(builder.start(self.tracer()))
-        };
-        OpSpan {
-            context,
-            enabled: true,
+        let parent = session
+            .and_then(|s| s.transaction.otel_span.as_ref())
+            .map(|TxnSpan(cx)| cx.clone())
+            .unwrap_or_else(Context::current);
+        let span = builder.start_with_context(self.tracer(), &parent);
+        if !span.span_context().is_valid() {
+            return OpSpan {
+                context: parent,
+                enabled: false,
+            };
         }
+        let enabled = span.is_recording();
+        let context = parent.with_span(span);
+        OpSpan { context, enabled }
     }
 
     pub(crate) fn start_command_span(
@@ -149,7 +151,7 @@ impl Client {
         op: &impl Operation,
         conn_info: &ConnectionInfo,
         stream_desc: &StreamDescription,
-        message: &Message,
+        message: &mut Message,
         cmd_attrs: CommandAttributes,
     ) -> CmdSpan {
         let op = op.otel();
@@ -165,7 +167,7 @@ impl Client {
         attrs.extend([
             KeyValue::new(
                 "db.query.summary",
-                format!("{} {}", &cmd_attrs.name, op_target(op)),
+                format!("{} {}", cmd_attrs.name, op_target(op)),
             ),
             KeyValue::new("db.mongodb.driver_connection_id", otel_driver_conn_id),
             KeyValue::new("server.type", stream_desc.initial_server_type.to_string()),
@@ -190,30 +192,41 @@ impl Client {
         if let Some(server_id) = &conn_info.server_id {
             attrs.push(KeyValue::new("db.mongodb.server_connection_id", *server_id));
         }
-        let text_max_len = self.options().otel_query_text_max_length();
-        if text_max_len > 0 {
-            let mut doc = message.get_command_document();
-            for key in ["lsid", "$db", "$clusterTime", "signature"] {
-                doc.remove(key);
-            }
-            attrs.push(KeyValue::new(
-                "db.query.text",
-                crate::bson_util::doc_to_json_str(doc, text_max_len),
-            ));
-        }
-        if let Some(cursor_id) = op.cursor_id() {
-            attrs.push(KeyValue::new("db.mongodb.cursor_id", cursor_id));
-        }
-        let span = self
+        let mut span = self
             .tracer()
             .span_builder(cmd_attrs.name)
             .with_kind(SpanKind::Client)
             .with_attributes(attrs)
             .start(self.tracer());
-        CmdSpan {
-            context: Context::current_with_span(span),
-            enabled: true,
+        if !span.span_context().is_valid() {
+            return CmdSpan {
+                context: Context::current(),
+                enabled: false,
+            };
         }
+        let enabled = span.is_recording();
+        if enabled {
+            let text_max_len = self.options().otel_query_text_max_length();
+            if text_max_len > 0 {
+                let doc = message.get_raw_command_document();
+
+                span.set_attribute(KeyValue::new(
+                    "db.query.text",
+                    crate::bson_util::rawdoc_to_json_str_otel(&doc, text_max_len)
+                        .unwrap_or_else(crate::bson_util::doc_err),
+                ));
+            }
+        }
+        let out = CmdSpan {
+            context: Context::current_with_span(span),
+            enabled,
+        };
+        if stream_desc.max_wire_version.is_some_and(|v| v >= 29) {
+            message.telemetry = out
+                .traceparent()
+                .map(|p| crate::bson::rawdoc! { "otel": {"traceparent": p}});
+        }
+        out
     }
 
     pub(crate) fn start_transaction_span(&self) -> TxnSpan {
@@ -224,23 +237,45 @@ impl Client {
             .tracer()
             .span_builder("transaction")
             .with_kind(SpanKind::Client)
-            .with_attributes([KeyValue::new("db.system", "mongodb")])
+            .with_attributes([
+                KeyValue::new("db.system", "mongodb"),
+                KeyValue::new("db.system.name", "mongodb"),
+            ])
             .start(self.tracer());
+        if !span.span_context().is_valid() {
+            return TxnSpan(Context::current());
+        }
         TxnSpan(Context::current_with_span(span))
     }
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct OpSpan {
     context: Context,
     enabled: bool,
 }
 
 impl OpSpan {
-    pub(crate) fn record_error<T>(&self, result: &Result<T>) {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            context: Context::current(),
+            enabled: false,
+        }
+    }
+
+    pub(crate) fn record_operation_result<Op: Operation>(
+        &self,
+        result: &Result<ExecutionDetails<Op>>,
+    ) {
         if !self.enabled {
             return;
         }
-        record_error(&self.context, result);
+        record_result::<Op>(&self.context, result.as_ref().map(|d| &d.output));
+        if let Err(error) = result {
+            self.context
+                .span()
+                .set_attribute(KeyValue::new("error.type", error.kind.name()));
+        }
     }
 }
 
@@ -254,25 +289,55 @@ impl CmdSpan {
         if !self.enabled {
             return;
         }
-        if let Ok(out) = result {
-            if let Some(cursor_id) = <Op::Otel as OtelWitness>::output_cursor_id(out) {
-                let span = self.context.span();
-                span.set_attribute(KeyValue::new("db.mongodb.cursor_id", cursor_id));
-            }
+        record_result::<Op>(&self.context, result.as_ref());
+        if let Err(error) = result {
+            let span = self.context.span();
+            let error_type = if let Some(err_code) = error.code() {
+                let err_code = err_code.to_string();
+                span.set_attribute(KeyValue::new("db.response.status_code", err_code.clone()));
+                Cow::Owned(err_code)
+            } else {
+                Cow::Borrowed(error.kind.name())
+            };
+            span.set_attribute(KeyValue::new("error.type", error_type));
         }
-        record_error(&self.context, result);
+    }
+
+    fn traceparent(&self) -> Option<String> {
+        let span = self.context.span();
+        let ctx = span.span_context();
+        if !ctx.is_valid() {
+            return None;
+        }
+        Some(format!(
+            "00-{:032x}-{:016x}-{:02x}",
+            ctx.trace_id(),
+            ctx.span_id(),
+            ctx.trace_flags().to_u8()
+        ))
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct TxnSpan(Context);
 
-fn record_error<T>(context: &Context, result: &Result<T>) {
-    let error = if let Err(error) = result {
-        error
-    } else {
-        return;
-    };
+fn record_result<Op: Operation>(context: &Context, result: std::result::Result<&Op::O, &Error>) {
+    match result {
+        Ok(out) => record_output::<Op>(context, out),
+        Err(e) => record_error(context, e),
+    }
+}
+
+fn record_output<Op: Operation>(context: &Context, output: &Op::O) {
+    if let Some(cursor_id) = <Op::Otel as OtelWitness>::output_cursor_id(output) {
+        if cursor_id != 0 {
+            let span = context.span();
+            span.set_attribute(KeyValue::new("db.mongodb.cursor_id", cursor_id));
+        }
+    }
+}
+
+fn record_error(context: &Context, error: &Error) {
     let span = context.span();
     span.set_attributes([
         KeyValue::new("exception.message", error.to_string()),
@@ -280,12 +345,6 @@ fn record_error<T>(context: &Context, result: &Result<T>) {
         #[cfg(feature = "error-backtrace")]
         KeyValue::new("exception.stacktrace", error.backtrace.to_string()),
     ]);
-    if let ErrorKind::Command(cmd_err) = &*error.kind {
-        span.set_attribute(KeyValue::new(
-            "db.response.status_code",
-            cmd_err.code.to_string(),
-        ));
-    }
     span.record_error(error);
     span.set_status(opentelemetry::trace::Status::Error {
         description: error.to_string().into(),
@@ -307,10 +366,16 @@ fn common_attrs(op: &impl OtelInfo) -> Vec<KeyValue> {
     let name = target.name();
     let mut attrs = vec![
         KeyValue::new("db.system", "mongodb"),
+        KeyValue::new("db.system.name", "mongodb"),
         KeyValue::new("db.namespace", name.database.to_owned()),
     ];
     if let Some(coll) = name.collection {
         attrs.push(KeyValue::new("db.collection.name", coll.to_owned()));
+    }
+    if let Some(cursor_id) = op.cursor_id() {
+        if cursor_id != 0 {
+            attrs.push(KeyValue::new("db.mongodb.cursor_id", cursor_id));
+        }
     }
     attrs
 }

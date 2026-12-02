@@ -147,7 +147,7 @@ async fn valid_pass() {
 
     run_unified_tests(&["unified-test-format", "valid-pass"])
         .skip_files(&skipped_files)
-        // This test relies on old OP_QUERY behavior that many drivers still use for < 4.4, but
+        // This test relies on old OP_QUERY behavior that many drivers still use for <= 4.4, but
         // we do not use, due to never implementing OP_QUERY.
         .skip_tests(&["A successful find event with a getmore and the server kills the cursor (<= 4.4)"])
         .await;
@@ -215,7 +215,7 @@ async fn expect_failures(spec: &[&str], skipped_files: Option<&'static [&'static
             })
             .catch_unwind()
             .await
-            .expect_err(&format!("Tests from {:?} should have failed", &path));
+            .expect_err(&format!("Tests from {path:?} should have failed"));
         }
     }
 }

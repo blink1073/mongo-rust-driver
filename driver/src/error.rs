@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::{self, Debug},
     sync::Arc,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -16,22 +17,31 @@ use crate::{
     bson::{doc, rawdoc, Bson, Document, RawDocumentBuf},
     cmap::RawCommandResponse,
     options::ServerAddress,
-    sdam::{ServerType, TopologyVersion},
+    sdam::TopologyVersion,
+    serde_util::{
+        deserialize_document_bypass_extjson,
+        deserialize_duration_option_from_u64_millis,
+    },
 };
 
 pub use bulk_write::{BulkWriteError, PartialBulkWriteResult};
 
-const RECOVERING_CODES: [i32; 5] = [11600, 11602, 13436, 189, 91];
-const NOTWRITABLEPRIMARY_CODES: [i32; 3] = [10107, 13435, 10058];
-const SHUTTING_DOWN_CODES: [i32; 2] = [11600, 91];
-const RETRYABLE_READ_CODES: [i32; 13] = [
+/// Codes indicating the node is in a recovering state (per the SDAM spec).
+/// SHUTTING_DOWN_CODES is a strict subset of these.
+pub(crate) const RECOVERING_CODES: [i32; 5] = [11600, 11602, 13436, 189, 91];
+/// Codes indicating the node is not a writable primary (per the SDAM spec).
+pub(crate) const NOTWRITABLEPRIMARY_CODES: [i32; 3] = [10107, 13435, 10058];
+/// Codes indicating the node is shutting down. Strict subset of RECOVERING_CODES;
+/// both sets must be updated together if new codes are added.
+pub(crate) const SHUTTING_DOWN_CODES: [i32; 2] = [11600, 91];
+/// Codes that make a read operation retryable.
+pub(crate) const RETRYABLE_READ_CODES: [i32; 13] = [
     11600, 11602, 10107, 13435, 13436, 189, 91, 7, 6, 89, 9001, 134, 262,
-];
-const RETRYABLE_WRITE_CODES: [i32; 12] = [
-    11600, 11602, 10107, 13435, 13436, 189, 91, 7, 6, 89, 9001, 262,
 ];
 const UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL_CODES: [i32; 3] = [50, 64, 91];
 const REAUTHENTICATION_REQUIRED_CODE: i32 = 391;
+/// Code 43 is CursorNotFound, which is always resumable regardless of wire version.
+const CURSOR_NOT_FOUND_CODE: i32 = 43;
 
 /// Retryable write error label. This label will be added to an error when the error is
 /// write-retryable.
@@ -48,13 +58,16 @@ pub const UNKNOWN_TRANSACTION_COMMIT_RESULT: &str = "UnknownTransactionCommitRes
 pub const SYSTEM_OVERLOADED_ERROR: &str = "SystemOverloadedError";
 /// Indicates that an error is retryable.
 pub const RETRYABLE_ERROR: &str = "RetryableError";
+/// Indicates that no writes were performed before the error occurred.
+pub const NO_WRITES_PERFORMED: &str = "NoWritesPerformed";
+/// Indicates that a change stream can be resumed.
+pub const RESUMABLE_CHANGE_STREAM_ERROR: &str = "ResumableChangeStreamError";
 
 /// The result type for all methods that can return an error in the `mongodb` crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// An error that can occur in the `mongodb` crate. The inner
-/// [`ErrorKind`](enum.ErrorKind.html) is wrapped in an `Box` to allow the errors to be
-/// cloned.
+/// [`ErrorKind`] is wrapped in an `Box` to allow the errors to be cloned.
 #[derive(Clone, Debug, Error)]
 #[cfg_attr(
     feature = "error-backtrace",
@@ -126,8 +139,8 @@ impl Error {
     pub(crate) fn pool_cleared_error(address: &ServerAddress, cause: &Error) -> Self {
         ErrorKind::ConnectionPoolCleared {
             message: format!(
-                "Connection pool for {address} cleared because another operation failed with: \
-                 {cause}"
+                "Connection pool for {} cleared because another operation failed with: {cause}",
+                Redact(address)
             ),
         }
         .into()
@@ -186,18 +199,13 @@ impl Error {
         matches!(self.kind.as_ref(), ErrorKind::Authentication { .. })
     }
 
-    #[cfg(all(feature = "in-use-encryption", test))]
-    pub(crate) fn is_command_error(&self) -> bool {
-        matches!(self.kind.as_ref(), ErrorKind::Command(_))
-    }
-
     pub(crate) fn is_network_timeout(&self) -> bool {
-        matches!(self.kind.as_ref(), ErrorKind::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
+        matches!(self.kind.as_ref(), ErrorKind::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
     }
 
     /// Whether this error is an "ns not found" error or not.
     pub(crate) fn is_ns_not_found(&self) -> bool {
-        matches!(self.kind.as_ref(), ErrorKind::Command(ref err) if err.code == 26)
+        matches!(self.kind.as_ref(), ErrorKind::Command(err) if err.code == 26)
     }
 
     pub(crate) fn is_server_selection_error(&self) -> bool {
@@ -223,42 +231,9 @@ impl Error {
         self.contains_label(RETRYABLE_WRITE_ERROR)
     }
 
-    fn is_write_concern_error(&self) -> bool {
-        match *self.kind {
-            ErrorKind::Write(WriteFailure::WriteConcernError(_)) => true,
-            ErrorKind::InsertMany(ref insert_many_error)
-                if insert_many_error.write_concern_error.is_some() =>
-            {
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether a "RetryableWriteError" label should be added to this error. If max_wire_version
-    /// indicates a 4.4+ server, a label should only be added if the error is a network error.
-    /// Otherwise, a label should be added if the error is a network error or the error code
-    /// matches one of the retryable write codes.
-    pub(crate) fn should_add_retryable_write_label(
-        &self,
-        max_wire_version: i32,
-        server_type: Option<ServerType>,
-    ) -> bool {
-        if max_wire_version > 8 {
-            return self.is_network_error();
-        }
-        if self.is_network_error() {
-            return true;
-        }
-
-        if server_type == Some(ServerType::Mongos) && self.is_write_concern_error() {
-            return false;
-        }
-
-        match &self.sdam_code() {
-            Some(code) => RETRYABLE_WRITE_CODES.contains(code),
-            None => false,
-        }
+    /// Whether a "RetryableWriteError" label should be added to this error.
+    pub(crate) fn should_add_retryable_write_label(&self) -> bool {
+        self.is_network_error()
     }
 
     pub(crate) fn should_add_unknown_transaction_commit_result_label(&self) -> bool {
@@ -331,7 +306,7 @@ impl Error {
     }
 
     #[cfg(feature = "dns-resolver")]
-    pub(crate) fn from_resolve_error(error: hickory_resolver::ResolveError) -> Self {
+    pub(crate) fn from_resolve_error(error: hickory_net::NetError) -> Self {
         ErrorKind::DnsResolve {
             message: error.to_string(),
         }
@@ -347,7 +322,7 @@ impl Error {
     }
 
     pub(crate) fn is_non_timeout_network_error(&self) -> bool {
-        matches!(self.kind.as_ref(), ErrorKind::Io(ref io_err) if io_err.kind() != std::io::ErrorKind::TimedOut)
+        matches!(self.kind.as_ref(), ErrorKind::Io(io_err) if io_err.kind() != std::io::ErrorKind::TimedOut)
     }
 
     pub(crate) fn is_network_error(&self) -> bool {
@@ -384,7 +359,7 @@ impl Error {
     }
 
     /// Gets the code from this error.
-    #[cfg(test)]
+    #[cfg(any(feature = "opentelemetry", test))]
     pub(crate) fn code(&self) -> Option<i32> {
         match self.kind.as_ref() {
             ErrorKind::Command(command_error) => Some(command_error.code),
@@ -393,6 +368,10 @@ impl Error {
                 ..
             }) => Some(wc_error.code),
             ErrorKind::Write(e) => Some(e.code()),
+            ErrorKind::Io(e) => e
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<Error>())
+                .and_then(|e| e.code()),
             _ => None,
         }
         .or_else(|| self.source.as_ref().and_then(|s| s.sdam_code()))
@@ -442,12 +421,12 @@ impl Error {
     #[cfg(test)]
     pub(crate) fn code_name(&self) -> Option<&str> {
         match self.kind.as_ref() {
-            ErrorKind::Command(ref cmd_err) => Some(cmd_err.code_name.as_str()),
-            ErrorKind::Write(ref failure) => match failure {
-                WriteFailure::WriteConcernError(ref wce) => Some(wce.code_name.as_str()),
-                WriteFailure::WriteError(ref we) => we.code_name.as_deref(),
+            ErrorKind::Command(cmd_err) => Some(cmd_err.code_name.as_str()),
+            ErrorKind::Write(failure) => match failure {
+                WriteFailure::WriteConcernError(wce) => Some(wce.code_name.as_str()),
+                WriteFailure::WriteError(we) => we.code_name.as_deref(),
             },
-            ErrorKind::InsertMany(ref bwe) => bwe
+            ErrorKind::InsertMany(bwe) => bwe
                 .write_concern_error
                 .as_ref()
                 .map(|wce| wce.code_name.as_str()),
@@ -487,29 +466,9 @@ impl Error {
 
     /// If this error is resumable as per the change streams spec.
     pub(crate) fn is_resumable(&self) -> bool {
-        if !self.is_server_error() {
-            return true;
-        }
-        let code = self.sdam_code();
-        if code == Some(43) {
-            return true;
-        }
-        if matches!(self.wire_version, Some(v) if v >= 9)
-            && self.contains_label("ResumableChangeStreamError")
-        {
-            return true;
-        }
-        if let (Some(code), true) = (code, matches!(self.wire_version, Some(v) if v < 9)) {
-            if [
-                6, 7, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436, 63, 150, 13388,
-                234, 133,
-            ]
-            .contains(&code)
-            {
-                return true;
-            }
-        }
-        false
+        !self.is_server_error()
+            || self.sdam_code() == Some(CURSOR_NOT_FOUND_CODE)
+            || self.contains_label(RESUMABLE_CHANGE_STREAM_ERROR)
     }
 
     pub(crate) fn is_incompatible_server(&self) -> bool {
@@ -529,6 +488,14 @@ impl Error {
     pub(crate) fn topology_version(&self) -> Option<TopologyVersion> {
         match self.kind.as_ref() {
             ErrorKind::Command(c) => c.topology_version,
+            _ => None,
+        }
+    }
+
+    /// Returns the value for [`CommandError::base_backoff`] if this error is a command error.
+    pub fn base_backoff(&self) -> Option<Duration> {
+        match self.kind.as_ref() {
+            ErrorKind::Command(command_error) => command_error.base_backoff,
             _ => None,
         }
     }
@@ -563,7 +530,7 @@ impl Error {
                 for write_concern_error in bulk_write_error.write_concern_errors.iter_mut() {
                     write_concern_error.redact();
                 }
-                for (_, write_error) in bulk_write_error.write_errors.iter_mut() {
+                for write_error in bulk_write_error.write_errors.values_mut() {
                     write_error.redact();
                 }
             }
@@ -879,6 +846,14 @@ pub struct CommandError {
     /// The topology version reported by the server in the error response.
     #[serde(rename = "topologyVersion")]
     pub(crate) topology_version: Option<TopologyVersion>,
+
+    /// The base amount of time to back off before retrying an operation.
+    #[serde(
+        rename = "baseBackoffMS",
+        deserialize_with = "deserialize_duration_option_from_u64_millis",
+        default
+    )]
+    pub base_backoff: Option<Duration>,
 }
 
 impl CommandError {
@@ -917,7 +892,11 @@ pub struct WriteConcernError {
     pub message: String,
 
     /// A document identifying the write concern setting related to the error.
-    #[serde(rename = "errInfo")]
+    #[serde(
+        rename = "errInfo",
+        default,
+        deserialize_with = "deserialize_document_bypass_extjson"
+    )]
     pub details: Option<Document>,
 
     /// Labels categorizing the error.
@@ -957,7 +936,11 @@ pub struct WriteError {
 
     /// A document providing more information about the write error (e.g. details
     /// pertaining to document validation).
-    #[serde(rename = "errInfo")]
+    #[serde(
+        rename = "errInfo",
+        default,
+        deserialize_with = "deserialize_document_bypass_extjson"
+    )]
     pub details: Option<Document>,
 }
 
@@ -995,7 +978,11 @@ pub struct IndexedWriteError {
 
     /// A document providing more information about the write error (e.g. details
     /// pertaining to document validation).
-    #[serde(rename = "errInfo")]
+    #[serde(
+        rename = "errInfo",
+        default,
+        deserialize_with = "deserialize_document_bypass_extjson"
+    )]
     pub details: Option<Document>,
 }
 
@@ -1005,6 +992,24 @@ impl IndexedWriteError {
     fn redact(&mut self) {
         self.message = "REDACTED".to_string();
         self.details = None;
+    }
+}
+
+impl From<IndexedWriteError> for WriteError {
+    fn from(error: IndexedWriteError) -> Self {
+        let IndexedWriteError {
+            index: _index,
+            code,
+            code_name,
+            message,
+            details,
+        } = error;
+        Self {
+            code,
+            code_name,
+            message,
+            details,
+        }
     }
 }
 
@@ -1066,7 +1071,7 @@ impl WriteFailure {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(feature = "opentelemetry", test))]
     pub(crate) fn code(&self) -> i32 {
         match self {
             Self::WriteConcernError(e) => e.code,
@@ -1168,3 +1173,25 @@ macro_rules! load_balanced_mode_mismatch {
 }
 
 pub(crate) use load_balanced_mode_mismatch;
+
+pub(crate) struct Redact<T>(pub T);
+
+impl<T: std::fmt::Display> std::fmt::Display for Redact<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if cfg!(feature = "redact-errors") {
+            write!(f, "<redacted>")
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Redact<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if cfg!(feature = "redact-errors") {
+            write!(f, "<redacted>")
+        } else {
+            write!(f, "{:?}", self.0)
+        }
+    }
+}

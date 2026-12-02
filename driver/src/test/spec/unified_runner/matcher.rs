@@ -1,8 +1,8 @@
-use std::fmt::Debug;
+use std::{cmp::Ordering, fmt::Debug};
 
 use crate::{
     bson::{doc, spec::ElementType, Bson, Document},
-    bson_util::{get_double, get_int},
+    bson_util::get_int,
     event::{
         cmap::CmapEvent,
         command::CommandEvent,
@@ -115,15 +115,16 @@ pub(crate) fn tracing_events_match(
                             match code.parse::<u32>() {
                                 Ok(code) => {
                                     if code == 0 {
-                                        return Err(format! {
+                                        return Err(format!(
                                             "Expected a non-zero error code, but got {code}",
-                                        });
+                                        ));
                                     }
                                 }
                                 Err(err) => {
-                                    return Err(format! {
-                                        "Expected error code {code} to be parseable to a u32 but was not; got error {err:?}",
-                                    })
+                                    return Err(format!(
+                                        "Expected error code {code} to be parseable to a u32 but \
+                                         was not; got error {err:?}",
+                                    ))
                                 }
                             }
 
@@ -132,15 +133,16 @@ pub(crate) fn tracing_events_match(
                             // does not contain `REDACTED`" to mean
                             // unredacted)
                             if codename.is_empty() {
-                                return Err(format! {
+                                return Err(format!(
                                     "Expected a non-empty error codename, but got {codename}",
-                                });
+                                ));
                             }
 
                             if codename.contains("REDACTED") {
-                                return Err(format! {
-                                    "Expected error codename to not be redacted, but got {codename}",
-                                });
+                                return Err(format!(
+                                    "Expected error codename to not be redacted, but got \
+                                     {codename}",
+                                ));
                             }
 
                             // note: we can't really assert on error labels being redacted here
@@ -151,20 +153,23 @@ pub(crate) fn tracing_events_match(
                             let errmsg = captures.name("message").unwrap().as_str();
 
                             if failure_should_be_redacted && errmsg != "REDACTED" {
-                                return Err(format! {
-                                    "Expected command error message to be redacted, but was not; got message {errmsg}",
-                                });
+                                return Err(format!(
+                                    "Expected command error message to be redacted, but was not; \
+                                     got message {errmsg}",
+                                ));
                             } else if !failure_should_be_redacted && errmsg.contains("REDACTED") {
-                                return Err(format! {
-                                    "Expected command error message to not be redacted, but was; got message {errmsg}",
-                                });
+                                return Err(format!(
+                                    "Expected command error message to not be redacted, but was; \
+                                     got message {errmsg}",
+                                ));
                             }
                         } else if let Some(captures) = IO_ERROR_REGEX.captures(failure_str) {
                             let message = captures.name("message").unwrap().as_str();
                             if message.is_empty() || message.contains("REDACTED") {
-                                return Err(format! {
-                                    "Expected I/O error message to not be redacted, but was; got message {message}",
-                                });
+                                return Err(format!(
+                                    "Expected I/O error message to not be redacted, but was; got \
+                                     message {message}",
+                                ));
                             }
                         }
                     }
@@ -560,19 +565,50 @@ fn special_operator_matches(
         }
         "$$matchAsRoot" => results_match_inner(actual, value, false, true, entities),
         "$$lte" => {
-            let Some(expected) = get_double(value) else {
-                return Err(format!("expected number for comparison, got {value}"));
-            };
-            let Some(actual) = actual.and_then(get_double) else {
-                return Err(format!("expected actual to be a number, got {actual:?}"));
-            };
-            if actual > expected {
-                return Err(format!("expected actual to be <= {expected}, got {actual}"));
+            if compare(actual, value)? == Ordering::Greater {
+                return Err(format!(
+                    "expected actual to be <= {value:?}, got {actual:?}"
+                ));
+            }
+            Ok(())
+        }
+        "$$gte" => {
+            if compare(actual, value)? == Ordering::Less {
+                return Err(format!(
+                    "expected actual to be >= {value:?}, got {actual:?}"
+                ));
             }
             Ok(())
         }
         other => panic!("unknown special operator: {other}"),
     }
+}
+
+fn compare(actual: Option<&Bson>, expected: &Bson) -> Result<Ordering, String> {
+    let expected = match expected {
+        Bson::Int32(i) => Bson::Int64(*i as i64),
+        Bson::Int64(i) => Bson::Int64(*i),
+        Bson::Double(f) => Bson::Double(*f),
+        _ => return Err(format!("expected number for comparison, got {expected}")),
+    };
+    let actual = match actual {
+        Some(Bson::Int32(i)) => Bson::Int64(*i as i64),
+        Some(Bson::Int64(i)) => Bson::Int64(*i),
+        Some(Bson::Double(f)) => Bson::Double(*f),
+        _ => return Err(format!("expected actual to be a number, got {actual:?}")),
+    };
+    match (&actual, &expected) {
+        (Bson::Int64(a), Bson::Int64(e)) => Some(a.cmp(e)),
+        (Bson::Double(a), Bson::Double(e)) => a.partial_cmp(e),
+        (Bson::Int64(a), Bson::Double(e)) => (*a as f64).partial_cmp(e),
+        (Bson::Double(a), Bson::Int64(e)) => a.partial_cmp(&(*e as f64)),
+        _ => {
+            return Err(format!(
+                "broken matcher: invalid types ({expected:?}, {actual:?})"
+            ))
+        }
+    }
+    .ok_or_else(|| format!("cannot compare {expected:?} and {actual:?}"))
 }
 
 fn entity_matches(id: &str, actual: Option<&Bson>, entities: &EntityMap) -> Result<(), String> {

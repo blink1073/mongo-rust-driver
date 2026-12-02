@@ -189,8 +189,9 @@ async fn run_tests(path: &[&str], skipped_files: &[&str]) {
                         if let Some(expected_number) = get_int(expected_value) {
                             let actual_number = get_int(actual_value).unwrap_or_else(|| {
                                 panic!(
-                                    "{}: {} should be a numeric value but got {}",
-                                    &test_case.description, expected_key, actual_value
+                                    "{}: {expected_key} should be a numeric value but got \
+                                     {actual_value}",
+                                    test_case.description
                                 )
                             });
                             assert_eq!(actual_number, expected_number, "{}", test_case.description);
@@ -240,6 +241,8 @@ async fn run_connection_string_spec_tests() {
         // All the tests in this file use unix domain sockets
         skipped_files.push("valid-db-with-dotted-name.json");
     }
+    // Different test format; run by `test::spec::credential_disclosure`.
+    skipped_files.push("credential-disclosure.json");
 
     run_tests(&["connection-string"], &skipped_files).await;
 }
@@ -266,7 +269,7 @@ async fn uuid_representations() {
         .expect_err("expect `unknownLegacy` to be an invalid argument for `uuidRepresentation`");
     assert_eq!(
         "connection string `uuidRepresentation` option can be one of `csharpLegacy`, \
-         `javaLegacy`, or `pythonLegacy`. Received invalid `unknownLegacy`"
+         `javaLegacy`, or `pythonLegacy`"
             .to_string(),
         uuid_err
     );
@@ -455,10 +458,24 @@ async fn tls_insecure() {
 
     let uri = "mongodb://localhost:27017?tlsInsecure=true&tls=false";
     let error = ClientOptions::parse(uri).await.unwrap_err();
-    assert!(error
-        .message()
-        .unwrap()
-        .contains("other TLS options are set"));
+    assert_eq!(
+        error.message().as_deref(),
+        Some("cannot set tls=false if other TLS options are set")
+    );
+
+    let uri = "mongodb://localhost:27017?tls=false&ssl=true";
+    let error = ClientOptions::parse(uri).await.unwrap_err();
+    assert_eq!(
+        error.message().as_deref(),
+        Some("cannot set ssl=true if TLS is disabled")
+    );
+
+    let uri = "mongodb://localhost:27017?tlsCAFile=/tmp/ca.pem&tls=false";
+    let error = ClientOptions::parse(uri).await.unwrap_err();
+    assert_eq!(
+        error.message().as_deref(),
+        Some("cannot set tls=false if other TLS options are set")
+    );
 
     let uri = "mongodb://localhost:27017?tlsInsecure=true&tlsAllowInvalidCertificates=true";
     let error = ClientOptions::parse(uri).await.unwrap_err();

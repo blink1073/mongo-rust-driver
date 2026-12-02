@@ -1,16 +1,16 @@
-use std::convert::TryInto;
-
 use crate::{
-    bson::{Document, RawBsonRef, RawDocumentBuf},
+    bson::{RawBsonRef, RawDocumentBuf},
     bson_compat::{cstr, CStr},
     client::SESSIONS_UNSUPPORTED_COMMANDS,
     cmap::{conn::PinnedConnectionHandle, Command, RawCommandResponse, StreamDescription},
     error::{Error, Result},
+    operation::{Base, OperationImpl},
+    options::ClientOptions,
     selection_criteria::SelectionCriteria,
     Database,
 };
 
-use super::{ExecutionContext, OperationWithDefaults};
+use super::{BaseOperation, ResponseContext};
 
 #[derive(Debug, Clone)]
 pub(crate) struct RunCommand<'conn> {
@@ -44,8 +44,8 @@ impl<'conn> RunCommand<'conn> {
     }
 }
 
-impl OperationWithDefaults for RunCommand<'_> {
-    type O = Document;
+impl BaseOperation for RunCommand<'_> {
+    type O = RawDocumentBuf;
 
     // Since we can't actually specify a string statically here, we just put a descriptive string
     // that should fail loudly if accidentally passed to the server.
@@ -75,9 +75,9 @@ impl OperationWithDefaults for RunCommand<'_> {
     fn handle_response<'a>(
         &'a self,
         response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        Ok(response.raw_body().try_into()?)
+        Ok(response.raw_body().to_owned())
     }
 
     fn selection_criteria(&self) -> super::Feature<&SelectionCriteria> {
@@ -97,6 +97,10 @@ impl OperationWithDefaults for RunCommand<'_> {
             .unwrap_or(false)
     }
 
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+        options.retry_reads != Some(false) && options.retry_writes != Some(false)
+    }
+
     fn pinned_connection(&self) -> Option<&PinnedConnectionHandle> {
         self.pinned_connection
     }
@@ -111,6 +115,10 @@ impl OperationWithDefaults for RunCommand<'_> {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for RunCommand<'_> {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

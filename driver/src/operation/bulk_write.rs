@@ -10,16 +10,19 @@ use crate::{
     bson_compat::{cstr, CStr},
     bson_util::{self, RawDocumentCollection},
     checked::Checked,
-    cmap::{Command, RawCommandResponse, StreamDescription},
-    cursor::CursorSpecification,
+    client::{executor::ExecutionContext, session::TransactionState},
+    cmap::{conn::WriteErrorBody, Command, RawCommandResponse, StreamDescription},
+    cursor::{common::CursorSpecification, NewCursor},
     error::{BulkWriteError, Error, ErrorKind, Result},
     operation::{
         run_command::RunCommand,
+        Base,
+        BaseOperation,
         GetMore,
-        OperationWithDefaults,
+        OperationImpl,
         MAX_ENCRYPTED_WRITE_SIZE,
     },
-    options::{BulkWriteOptions, OperationType, WriteModel},
+    options::{BulkWriteOptions, ClientOptions, OperationType, WriteModel},
     results::{BulkWriteResult, DeleteResult, InsertOneResult, UpdateResult},
     BoxFuture,
     Client,
@@ -28,13 +31,7 @@ use crate::{
     SessionCursor,
 };
 
-use super::{
-    ExecutionContext,
-    Retryability,
-    WriteResponseBody,
-    OP_MSG_OVERHEAD_BYTES,
-    SERVER_8_0_0_WIRE_VERSION,
-};
+use super::{ResponseContext, Retryability, OP_MSG_OVERHEAD_BYTES, SERVER_8_0_0_WIRE_VERSION};
 
 use server_responses::*;
 
@@ -94,12 +91,13 @@ where
 
     async fn do_get_mores(
         &self,
-        context: &mut ExecutionContext<'_>,
+        context: &mut ResponseContext<'_>,
         cursor_specification: CursorSpecification,
         result: &mut impl BulkWriteResult,
         error: &mut BulkWriteError,
     ) -> Result<()> {
-        let mut responses = crate::cursor::reply_batch(&cursor_specification.initial_reply)?;
+        let mut responses =
+            crate::cursor::common::reply_batch(&cursor_specification.initial_reply)?;
         let mut more_responses = cursor_specification.info.id != 0;
         let mut namespace = cursor_specification.info.ns.clone();
         loop {
@@ -117,13 +115,14 @@ where
             let txn_number = context
                 .session
                 .as_mut()
-                .and_then(|s| s.get_txn_number_for_operation(get_more.retryability()));
+                .and_then(|s| s.get_txn_number_for_operation(Retryability::None));
+            let mut exec_context = ExecutionContext::explicit(context.session.as_deref_mut());
             let get_more_result = self
                 .client
                 .execute_operation_on_connection(
                     &mut get_more,
+                    &mut exec_context,
                     context.connection,
-                    &mut context.session,
                     txn_number,
                     Retryability::None,
                     context.effective_criteria.clone(),
@@ -144,12 +143,14 @@ where
                             None,
                             None,
                         );
+                        let mut exec_context =
+                            ExecutionContext::explicit(context.session.as_deref_mut());
                         let _ = self
                             .client
                             .execute_operation_on_connection(
                                 &mut run_command,
+                                &mut exec_context,
                                 context.connection,
-                                &mut context.session,
                                 txn_number,
                                 Retryability::None,
                                 context.effective_criteria.clone(),
@@ -160,7 +161,7 @@ where
                 }
             };
 
-            responses = crate::cursor::reply_batch(&get_more_response.raw_reply)?;
+            responses = crate::cursor::common::reply_batch(&get_more_response.raw_reply)?;
             more_responses = get_more_response.id != 0;
             namespace = get_more_response.ns;
         }
@@ -321,6 +322,13 @@ where
         match self.cache.get(namespace) {
             Some(index) => Ok((*index, 0)),
             None => {
+                if namespace.db.contains(".") {
+                    return Err(Error::invalid_argument(format!(
+                        "invalid database name {}: name cannot contain period",
+                        namespace.db
+                    )));
+                }
+
                 let namespace_doc = rawdoc! { "ns": namespace.to_string() };
                 let next_index = self.cache.len();
                 let bytes_added = T::bytes_added(next_index, &namespace_doc)?;
@@ -339,7 +347,7 @@ where
     }
 }
 
-impl<R> OperationWithDefaults for BulkWrite<'_, R>
+impl<R> BaseOperation for BulkWrite<'_, R>
 where
     R: BulkWriteResult,
 {
@@ -398,25 +406,26 @@ where
     fn handle_response_async<'b>(
         &'b self,
         raw_response: std::borrow::Cow<'b, RawCommandResponse>,
-        mut context: ExecutionContext<'b>,
+        mut context: ResponseContext<'b>,
     ) -> BoxFuture<'b, Result<Self::O>> {
         async move {
-            let response: WriteResponseBody<SummaryInfo> = raw_response.body()?;
-            let n_errors: usize = Checked::new(response.body.n_errors).try_into()?;
+            let write_error: WriteErrorBody = raw_response.body()?;
+            let summary_info: SummaryInfo = raw_response.body()?;
+            let n_errors: usize = Checked::new(summary_info.n_errors).try_into()?;
 
             let mut error: BulkWriteError = Default::default();
             let mut result: R = Default::default();
 
             result.populate_summary_info(
-                response.body.n_inserted,
-                response.body.n_matched,
-                response.body.n_modified,
-                response.body.n_upserted,
-                response.body.n_deleted,
+                summary_info.n_inserted,
+                summary_info.n_matched,
+                summary_info.n_modified,
+                summary_info.n_upserted,
+                summary_info.n_deleted,
             );
 
-            if let Some(write_concern_error) = response.write_concern_error {
-                error.write_concern_errors.push(write_concern_error);
+            if let Some(write_concern_error) = write_error.write_concern_error {
+                error.write_concern_errors.push(write_concern_error.0);
             }
 
             let specification = CursorSpecification::new(
@@ -431,6 +440,14 @@ where
                 self.options.and_then(|options| options.comment.clone()),
             )?;
 
+            // The transaction state needs to be transitioned here to avoid adding
+            // startTransaction:true to getMore commands.
+            if let Some(ref mut session) = context.session {
+                if session.transaction.state == TransactionState::Starting {
+                    session.transaction.state = TransactionState::InProgress;
+                }
+            }
+
             let iteration_result = if self.client.is_load_balanced() {
                 // Using a cursor with a pinned connection is not feasible here; see RUST-2131 for
                 // more details.
@@ -439,8 +456,12 @@ where
             } else {
                 match context.session {
                     Some(session) => {
-                        let mut session_cursor =
-                            SessionCursor::new(self.client.clone(), specification, None)?;
+                        let mut session_cursor = SessionCursor::generic_new(
+                            self.client.clone(),
+                            specification,
+                            None,
+                            None,
+                        )?;
                         self.iterate_results_cursor(
                             session_cursor.stream(session),
                             &mut result,
@@ -449,7 +470,8 @@ where
                         .await
                     }
                     None => {
-                        let cursor = Cursor::new(self.client.clone(), specification, None, None)?;
+                        let cursor =
+                            Cursor::generic_new(self.client.clone(), specification, None, None)?;
                         self.iterate_results_cursor(cursor, &mut result, &mut error)
                             .await
                     }
@@ -478,7 +500,7 @@ where
                     error.partial_result = Some(result.into_partial_result());
                 }
 
-                let error = Error::new(ErrorKind::BulkWrite(error), response.labels)
+                let error = Error::new(ErrorKind::BulkWrite(error), write_error.labels)
                     .with_source(iteration_result.err());
                 Err(error)
             }
@@ -486,12 +508,16 @@ where
         .boxed()
     }
 
-    fn retryability(&self) -> Retryability {
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
         if self.models.iter().any(|model| model.multi() == Some(true)) {
             Retryability::None
         } else {
-            Retryability::Write
+            Retryability::write(options)
         }
+    }
+
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+        options.retry_writes != Some(false)
     }
 
     fn write_concern(&self) -> super::Feature<&crate::options::WriteConcern> {
@@ -507,6 +533,10 @@ where
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl<R: BulkWriteResult> OperationImpl for BulkWrite<'_, R> {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

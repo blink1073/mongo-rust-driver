@@ -1,15 +1,15 @@
 use crate::{
     bson::rawdoc,
     bson_compat::{cstr, CStr},
-    client::session::TransactionPin,
+    client::{session::TransactionPin, Retry},
     cmap::{conn::PinnedConnectionHandle, Command, RawCommandResponse, StreamDescription},
     error::Result,
-    operation::Retryability,
-    options::{SelectionCriteria, WriteConcern},
+    operation::{Base, OperationImpl, Retryability},
+    options::{ClientOptions, SelectionCriteria, WriteConcern},
     Client,
 };
 
-use super::{ExecutionContext, OperationWithDefaults, WriteConcernOnlyBody};
+use super::{BaseOperation, ResponseContext};
 
 pub(crate) struct AbortTransaction {
     write_concern: Option<WriteConcern>,
@@ -31,7 +31,7 @@ impl AbortTransaction {
     }
 }
 
-impl OperationWithDefaults for AbortTransaction {
+impl BaseOperation for AbortTransaction {
     type O = ();
 
     const NAME: &'static CStr = cstr!("abortTransaction");
@@ -47,10 +47,9 @@ impl OperationWithDefaults for AbortTransaction {
     fn handle_response<'a>(
         &'a self,
         response: &RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        let response: WriteConcernOnlyBody = response.body()?;
-        response.validate()
+        response.validate_single_write()
     }
 
     fn selection_criteria(&self) -> super::Feature<&SelectionCriteria> {
@@ -71,11 +70,12 @@ impl OperationWithDefaults for AbortTransaction {
         self.write_concern.as_ref().into()
     }
 
-    fn retryability(&self) -> Retryability {
+    fn retryability(&self, _options: &ClientOptions) -> Retryability {
+        // abortTransaction is retryable regardless of the value of retryWrites
         Retryability::Write
     }
 
-    fn update_for_retry(&mut self) {
+    fn update_for_retry(&mut self, _retry: Option<&Retry>) {
         // The session must be "unpinned" before server selection for a retry.
         self.pinned = None;
     }
@@ -84,8 +84,16 @@ impl OperationWithDefaults for AbortTransaction {
         crate::operation::OperationTarget::admin(&self.target)
     }
 
+    fn is_after_cluster_time_write(&self) -> bool {
+        false
+    }
+
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for AbortTransaction {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

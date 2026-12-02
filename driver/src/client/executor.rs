@@ -1,31 +1,23 @@
-#[cfg(feature = "in-use-encryption")]
-use crate::bson::RawDocumentBuf;
-use crate::{
-    bson::{doc, RawBsonRef, RawDocument, Timestamp},
-    cursor::{CursorInformation, CursorSpecification},
-    operation::{Feature, OperationTarget},
-};
-#[cfg(feature = "in-use-encryption")]
-use futures_core::future::BoxFuture;
-use serde::de::DeserializeOwned;
-use std::{borrow::Cow, sync::LazyLock};
+pub(super) mod retry;
 
 use std::{
-    borrow::BorrowMut,
+    borrow::{BorrowMut, Cow},
     collections::HashSet,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, LazyLock},
     time::Instant,
 };
 
-use super::{options::ServerAddress, session::TransactionState, Client, ClientSession};
+#[cfg(feature = "in-use-encryption")]
+use futures_core::future::BoxFuture;
+use serde::de::DeserializeOwned;
+
 use crate::{
-    bson::Document,
+    bson::{Document, RawBsonRef, RawDocument, RawDocumentBuf, Timestamp},
     change_stream::{
+        common::{ChangeStreamData, WatchArgs},
         event::ChangeStreamEvent,
         session::SessionChangeStream,
         ChangeStream,
-        ChangeStreamData,
-        WatchArgs,
     },
     cmap::{
         conn::{
@@ -37,29 +29,36 @@ use crate::{
         RawCommandResponse,
         StreamDescription,
     },
-    cursor::{session::SessionCursor, Cursor},
+    cursor::{
+        common::{CursorInformation, CursorSpecification},
+        session::SessionCursor,
+        Cursor,
+        NewCursor,
+    },
     error::{
         Error,
         ErrorKind,
         Result,
         RETRYABLE_WRITE_ERROR,
+        SYSTEM_OVERLOADED_ERROR,
         TRANSIENT_TRANSACTION_ERROR,
         UNKNOWN_TRANSACTION_COMMIT_RESULT,
     },
     event::command::{
-        CommandEvent,
+        raw::{RawCommandEvent, RawCommandStartedEvent, RawCommandSucceededEvent},
         CommandFailedEvent,
-        CommandStartedEvent,
-        CommandSucceededEvent,
     },
     hello::LEGACY_HELLO_COMMAND_NAME_LOWERCASE,
     operation::{
         aggregate::change_stream::ChangeStreamAggregate,
+        is_commit_or_abort,
         AbortTransaction,
         CommandErrorBody,
         CommitTransaction,
-        ExecutionContext,
+        Feature,
         Operation,
+        OperationTarget,
+        ResponseContext,
         Retryability,
     },
     options::{ChangeStreamOptions, SelectionCriteria},
@@ -68,6 +67,9 @@ use crate::{
     tracking_arc::TrackingArc,
     ClusterTime,
 };
+
+use super::{session::TransactionState, Client, ClientSession};
+use retry::Retry;
 
 pub(crate) static REDACTED_COMMANDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     let mut hash_set = HashSet::new();
@@ -89,6 +91,103 @@ pub(crate) static HELLO_COMMAND_NAMES: LazyLock<HashSet<&'static str>> = LazyLoc
     hash_set
 });
 
+/// Details regarding the execution of an operation.
+pub(crate) struct ExecutionDetails<T: Operation> {
+    pub(crate) output: T::O,
+    pub(crate) connection: PooledConnection,
+}
+
+/// The session used in the execution of an operation.
+enum ExecutionSession<'a> {
+    Explicit(&'a mut ClientSession),
+    Implicit(Box<ClientSession>),
+    None,
+}
+
+impl<'a> ExecutionSession<'a> {
+    fn set_implicit(&mut self, implicit_session: ClientSession) {
+        *self = Self::Implicit(Box::new(implicit_session))
+    }
+
+    fn as_ref_option(&self) -> Option<&ClientSession> {
+        match self {
+            Self::Explicit(explicit) => Some(*explicit),
+            Self::Implicit(implicit) => Some(implicit),
+            Self::None => None,
+        }
+    }
+
+    fn as_ref_mut_option(&mut self) -> Option<&mut ClientSession> {
+        match self {
+            Self::Explicit(explicit) => Some(explicit),
+            Self::Implicit(implicit) => Some(implicit),
+            Self::None => None,
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.as_ref_option()
+            .map(|s| s.in_transaction())
+            .unwrap_or(false)
+    }
+
+    fn transaction_selection_criteria(&self) -> Option<&SelectionCriteria> {
+        let session = self.as_ref_option()?;
+        if !session.in_transaction() {
+            return None;
+        }
+        session
+            .transaction
+            .options
+            .as_ref()
+            .and_then(|o| o.selection_criteria.as_ref())
+    }
+}
+
+pub(crate) struct ExecutionContext<'a> {
+    session: ExecutionSession<'a>,
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) span: Option<crate::otel::OpSpan>,
+}
+
+impl<'a> ExecutionContext<'a> {
+    pub(crate) fn explicit(session: Option<&'a mut ClientSession>) -> Self {
+        Self {
+            session: match session {
+                Some(session) => ExecutionSession::Explicit(session),
+                None => ExecutionSession::None,
+            },
+            #[cfg(feature = "opentelemetry")]
+            span: None,
+        }
+    }
+
+    pub(crate) fn implicit(session: Option<ClientSession>) -> Self {
+        Self {
+            session: match session {
+                Some(session) => ExecutionSession::Implicit(Box::new(session)),
+                None => ExecutionSession::None,
+            },
+            #[cfg(feature = "opentelemetry")]
+            span: None,
+        }
+    }
+
+    fn take_implicit(&mut self) -> Option<ClientSession> {
+        match std::mem::replace(&mut self.session, ExecutionSession::None) {
+            ExecutionSession::Implicit(s) => Some(*s),
+            other => {
+                self.session = other;
+                None
+            }
+        }
+    }
+}
+
 impl Client {
     /// Execute the given operation.
     ///
@@ -100,133 +199,10 @@ impl Client {
         mut op: impl BorrowMut<T>,
         session: impl Into<Option<&mut ClientSession>>,
     ) -> Result<T::O> {
-        self.execute_operation_with_details(op.borrow_mut(), session)
+        let mut context = ExecutionContext::explicit(session.into());
+        self.execute_operation_with_details(op.borrow_mut(), &mut context)
             .await
             .map(|details| details.output)
-    }
-
-    #[cfg(not(feature = "opentelemetry"))]
-    async fn execute_operation_with_details<T: Operation>(
-        &self,
-        op: &mut T,
-        session: impl Into<Option<&mut ClientSession>>,
-    ) -> Result<ExecutionDetails<T>> {
-        self.execute_operation_with_details_inner(op, session.into())
-            .await
-    }
-
-    #[cfg(feature = "opentelemetry")]
-    async fn execute_operation_with_details<T: Operation>(
-        &self,
-        op: &mut T,
-        session: impl Into<Option<&mut ClientSession>>,
-    ) -> Result<ExecutionDetails<T>> {
-        use crate::otel::FutureExt as _;
-
-        let session = session.into();
-        let span = self.start_operation_span(op, session.as_deref());
-        let result = self
-            .execute_operation_with_details_inner(op, session)
-            .with_span(&span)
-            .await;
-        span.record_error(&result);
-
-        result
-    }
-
-    async fn execute_operation_with_details_inner<T: Operation>(
-        &self,
-        op: &mut T,
-        mut session: Option<&mut ClientSession>,
-    ) -> Result<ExecutionDetails<T>> {
-        // Validate inputs that can be checked before server selection and connection
-        // checkout.
-        if self.inner.shutdown.executed.load(Ordering::SeqCst) {
-            return Err(ErrorKind::Shutdown.into());
-        }
-
-        if session.as_ref().is_some_and(|s| s.in_transaction()) {
-            if op.read_concern().is_set() {
-                return Err(Error::invalid_argument(
-                    "Cannot set read concern after starting a transaction",
-                ));
-            }
-            if op.write_concern().is_set() {
-                return Err(Error::invalid_argument(
-                    "Cannot set write concern after starting a transaction",
-                ));
-            }
-        }
-
-        if let Feature::Set(wc) = op.write_concern() {
-            // TODO RUST-9: remove this validation
-            if !wc.is_acknowledged() {
-                return Err(ErrorKind::InvalidArgument {
-                    message: "Unacknowledged write concerns are not supported".to_string(),
-                }
-                .into());
-            }
-
-            wc.validate()?;
-        }
-
-        let op_target = op.target();
-        let selection_criteria = match op.selection_criteria() {
-            Feature::Set(s) => Some(s),
-            Feature::NotSupported => None,
-            Feature::Inherit => session
-                .as_ref()
-                .and_then(|s| {
-                    if s.in_transaction() {
-                        s.transaction
-                            .options
-                            .as_ref()
-                            .and_then(|o| o.selection_criteria.as_ref())
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| op_target.selection_criteria()),
-        }
-        .cloned();
-
-        // Validate the session and update its transaction status if needed.
-        if let Some(ref mut session) = session {
-            if !TrackingArc::ptr_eq(&self.inner, &session.client().inner) {
-                return Err(Error::invalid_argument(
-                    "the session provided to an operation must be created from the same client as \
-                     the collection/database on which the operation is being performed",
-                ));
-            }
-            if selection_criteria
-                .as_ref()
-                .and_then(|sc| sc.as_read_pref())
-                .is_some_and(|rp| rp != &ReadPreference::Primary)
-                && session.in_transaction()
-            {
-                return Err(ErrorKind::Transaction {
-                    message: "read preference in a transaction must be primary".into(),
-                }
-                .into());
-            }
-            // If the current transaction has been committed/aborted and it is not being
-            // re-committed/re-aborted, reset the transaction's state to None.
-            if matches!(
-                session.transaction.state,
-                TransactionState::Committed { .. }
-            ) && op.name() != CommitTransaction::NAME
-                || session.transaction.state == TransactionState::Aborted
-                    && op.name() != AbortTransaction::NAME
-            {
-                session.transaction.reset();
-            }
-        }
-
-        Box::pin(async {
-            self.execute_operation_with_retry(op, selection_criteria, session)
-                .await
-        })
-        .await
     }
 
     /// Execute the given operation, returning the cursor created by the operation.
@@ -235,50 +211,27 @@ impl Client {
     pub(crate) async fn execute_cursor_operation<Op, C>(
         &self,
         op: &mut Op,
-        mut session: Option<&mut ClientSession>,
+        context: &mut ExecutionContext<'_>,
     ) -> Result<C>
     where
         Op: Operation<O = CursorSpecification>,
         C: crate::cursor::NewCursor,
     {
         Box::pin(async {
-            let mut details = self
-                .execute_operation_with_details(op, session.as_deref_mut())
-                .await?;
+            let mut details = self.execute_operation_with_details(op, context).await?;
             let pinned = self.pin_connection_for_cursor(
                 &details.output.info,
                 &mut details.connection,
-                session,
+                context.session.as_ref_mut_option(),
             )?;
             C::generic_new(
                 self.clone(),
                 details.output,
-                details.implicit_session,
+                context.take_implicit(),
                 pinned,
             )
         })
         .await
-    }
-
-    pub(crate) fn is_load_balanced(&self) -> bool {
-        self.inner.options.load_balanced.unwrap_or(false)
-    }
-
-    pub(crate) fn pin_connection_for_cursor(
-        &self,
-        info: &CursorInformation,
-        conn: &mut PooledConnection,
-        session: Option<&mut ClientSession>,
-    ) -> Result<Option<PinnedConnectionHandle>> {
-        if let Some(handle) = session.and_then(|s| s.transaction.pinned_connection()) {
-            // Cursor operations on a transaction share the same pinned connection.
-            Ok(Some(handle.replicate()))
-        } else if self.is_load_balanced() && info.id != 0 {
-            // Cursor operations on load balanced topologies always pin connections.
-            Ok(Some(conn.pin()?))
-        } else {
-            Ok(None)
-        }
     }
 
     pub(crate) async fn execute_watch<T>(
@@ -298,21 +251,22 @@ impl Client {
                 target,
                 options,
             };
-            let mut implicit_session = resume_data
+
+            let implicit_session = resume_data
                 .as_mut()
                 .and_then(|rd| rd.implicit_session.take());
+            let mut context = ExecutionContext::implicit(implicit_session);
+
             let mut op = ChangeStreamAggregate::new(&args, resume_data)?;
 
             let mut details = self
-                .execute_operation_with_details(&mut op, implicit_session.as_mut())
+                .execute_operation_with_details(&mut op, &mut context)
                 .await?;
-            if let Some(session) = implicit_session {
-                details.implicit_session = Some(session);
-            }
             let (cursor_spec, cs_data) = details.output;
             let pinned =
                 self.pin_connection_for_cursor(&cursor_spec.info, &mut details.connection, None)?;
-            let cursor = Cursor::new(self.clone(), cursor_spec, details.implicit_session, pinned)?;
+            let cursor =
+                Cursor::generic_new(self.clone(), cursor_spec, context.take_implicit(), pinned)?;
 
             Ok(ChangeStream::new(cursor, args, cs_data))
         })
@@ -337,151 +291,287 @@ impl Client {
                 target,
                 options,
             };
-            let mut op = ChangeStreamAggregate::new(&args, resume_data)?;
+            let mut context = ExecutionContext::explicit(Some(session));
 
+            let mut op = ChangeStreamAggregate::new(&args, resume_data)?;
             let mut details = self
-                .execute_operation_with_details(&mut op, &mut *session)
+                .execute_operation_with_details(&mut op, &mut context)
                 .await?;
+
             let (cursor_spec, cs_data) = details.output;
             let pinned = self.pin_connection_for_cursor(
                 &cursor_spec.info,
                 &mut details.connection,
-                Some(session),
+                context.session.as_ref_mut_option(),
             )?;
-            let cursor = SessionCursor::new(self.clone(), cursor_spec, pinned)?;
-
+            let cursor = SessionCursor::generic_new(self.clone(), cursor_spec, None, pinned)?;
             Ok(SessionChangeStream::new(cursor, args, cs_data))
         })
         .await
     }
 
-    /// Selects a server and executes the given operation on it, optionally using a provided
-    /// session. Retries the operation upon failure if retryability is supported or after
-    /// reauthenticating if reauthentication is required.
+    #[cfg(not(feature = "opentelemetry"))]
+    pub(crate) async fn execute_operation_with_details<T: Operation>(
+        &self,
+        op: &mut T,
+        context: &mut ExecutionContext<'_>,
+    ) -> Result<ExecutionDetails<T>> {
+        self.execute_operation_with_details_inner(op, context).await
+    }
+
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) async fn execute_operation_with_details<T: Operation>(
+        &self,
+        op: &mut T,
+        context: &mut ExecutionContext<'_>,
+    ) -> Result<ExecutionDetails<T>> {
+        use crate::otel::FutureExt as _;
+
+        let span = match context.span.clone() {
+            Some(s) => s,
+            None => {
+                let s = self.start_operation_span(op, context.session.as_ref_option());
+                context.span = Some(s.clone());
+                s
+            }
+        };
+        let result = self
+            .execute_operation_with_details_inner(op, context)
+            .with_span(&span)
+            .await;
+        span.record_operation_result::<T>(&result);
+
+        result
+    }
+
+    async fn execute_operation_with_details_inner<T: Operation>(
+        &self,
+        op: &mut T,
+        context: &mut ExecutionContext<'_>,
+    ) -> Result<ExecutionDetails<T>> {
+        // Validate inputs that can be checked before server selection and connection
+        // checkout.
+        if self.inner.shutdown.executed.load(Ordering::SeqCst) {
+            return Err(ErrorKind::Shutdown.into());
+        }
+
+        if context.session.in_transaction() {
+            if op.read_concern().is_set() {
+                return Err(Error::invalid_argument(
+                    "Cannot set read concern after starting a transaction",
+                ));
+            }
+            if op.write_concern().is_set() {
+                return Err(Error::invalid_argument(
+                    "Cannot set write concern after starting a transaction",
+                ));
+            }
+        }
+
+        let op_target = op.target();
+
+        let write_concern = match op.write_concern() {
+            Feature::Set(write_concern) => Some(write_concern),
+            Feature::Inherit if !context.session.in_transaction() => op_target.write_concern(),
+            _ => None,
+        };
+        if let Some(write_concern) = write_concern {
+            if !write_concern.is_acknowledged() {
+                return Err(ErrorKind::InvalidArgument {
+                    message: "Unacknowledged write concerns are not supported".to_string(),
+                }
+                .into());
+            }
+            write_concern.validate()?;
+        }
+
+        let selection_criteria = match op.selection_criteria() {
+            Feature::Set(s) => Some(s),
+            Feature::NotSupported => None,
+            Feature::Inherit => context
+                .session
+                .transaction_selection_criteria()
+                .or_else(|| op_target.selection_criteria()),
+        }
+        .cloned();
+
+        // Validate the session and update its transaction status if needed.
+        if let Some(session) = context.session.as_ref_mut_option() {
+            if !TrackingArc::ptr_eq(&self.inner, &session.client().inner) {
+                return Err(Error::invalid_argument(
+                    "the session provided to an operation must be created from the same client as \
+                     the collection/database on which the operation is being performed",
+                ));
+            }
+            if session.in_transaction()
+                && selection_criteria
+                    .as_ref()
+                    .and_then(|sc| sc.as_read_pref())
+                    .is_some_and(|rp| rp != &ReadPreference::Primary)
+            {
+                return Err(ErrorKind::Transaction {
+                    message: "read preference in a transaction must be primary".into(),
+                }
+                .into());
+            }
+            // If the current transaction has been committed/aborted and it is not being
+            // re-committed/re-aborted, reset the transaction's state to None.
+            if matches!(
+                session.transaction.state,
+                TransactionState::Committed { .. }
+            ) && op.name() != CommitTransaction::NAME
+                || session.transaction.state == TransactionState::Aborted
+                    && op.name() != AbortTransaction::NAME
+            {
+                session.transaction.reset();
+            }
+        }
+
+        let result = Box::pin(async {
+            self.execute_operation_with_retry(op, context, selection_criteria)
+                .await
+        })
+        .await;
+
+        if let Some(session) = context.session.as_ref_mut_option() {
+            if session.transaction.state == TransactionState::Starting {
+                session.transaction.state = TransactionState::InProgress;
+            }
+        }
+
+        result
+    }
+
     async fn execute_operation_with_retry<T: Operation>(
         &self,
         op: &mut T,
+        context: &mut ExecutionContext<'_>,
         selection_criteria: Option<SelectionCriteria>,
-        mut session: Option<&mut ClientSession>,
     ) -> Result<ExecutionDetails<T>> {
-        let mut retry: Option<ExecutionRetry> = None;
-        let mut implicit_session: Option<ClientSession> = None;
-
+        let mut retry: Option<Retry> = None;
         loop {
-            if retry.is_some() {
-                op.update_for_retry();
+            match retry {
+                Some(retry) if retry.max_retries_reached() => {
+                    return Err(retry.last_error());
+                }
+                Some(retry) if retry.overloaded && !self.consume_from_token_bucket().await => {
+                    return Err(retry.last_error());
+                }
+                Some(ref retry) => {
+                    op.update_for_retry(Some(retry));
+                    if retry.overloaded {
+                        let backoff = retry.calculate_backoff(
+                            #[cfg(test)]
+                            self.options().test_options.as_ref(),
+                        );
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+                None => {}
             }
 
-            let selection_criteria = session
-                .as_ref()
+            let selection_criteria = context
+                .session
+                .as_ref_option()
                 .and_then(|s| s.transaction.pinned_mongos())
                 .or(selection_criteria.as_ref());
 
             let (server, effective_criteria) = match self
                 .select_server(
                     selection_criteria,
-                    &retry
-                        .as_ref()
-                        .map(|r| vec![&r.first_server])
-                        .unwrap_or_default(),
+                    retry.as_ref().map(|r| &r.deprioritized_servers),
                     (&*op).into(),
                 )
                 .await
             {
-                Ok(out) => out,
-                Err(mut err) => {
-                    retry.first_error()?;
-
-                    err.add_labels_and_update_pin(None, &mut session, None);
-                    return Err(err);
+                Ok(selected) => selected,
+                Err(mut error) => {
+                    retry::return_last_error(&mut retry)?;
+                    error.add_labels_and_update_pin(
+                        Retryability::None,
+                        context.session.as_ref_mut_option(),
+                    );
+                    return Err(error);
                 }
             };
-            let server_addr = server.address.clone();
 
-            let mut conn = match get_connection(&session, op, &server.pool).await {
-                Ok(c) => c,
-                Err(mut err) => {
-                    retry.first_error()?;
+            let is_transaction_op = context.session.in_transaction() && !is_commit_or_abort(op);
 
-                    err.add_labels_and_update_pin(None, &mut session, None);
-                    if err.is_read_retryable() && self.inner.options.retry_writes != Some(false) {
-                        err.add_label(RETRYABLE_WRITE_ERROR);
-                    }
-
-                    let retryability = op.retryability().with_options(self.options());
-                    let can_retry = match retryability {
-                        // Read-retryable operations should be retried on pool cleared errors during
-                        // connection checkout regardless of transaction status.
-                        Retryability::Read if err.is_pool_cleared() => true,
-                        _ => {
-                            retryability.can_retry_error(&err)
-                                && !session
-                                    .as_ref()
-                                    .is_some_and(|session| session.in_transaction())
-                        }
-                    };
-                    if can_retry {
-                        retry = Some(ExecutionRetry {
-                            prior_txn_number: None,
-                            first_error: err,
-                            first_server: server_addr.clone(),
-                        });
+            let mut connection =
+                match get_connection(context.session.as_ref_option(), op, &server.pool).await {
+                    Ok(connection) => connection,
+                    Err(mut error) => {
+                        error.add_labels_and_update_pin(
+                            op.retryability(self.options()),
+                            context.session.as_ref_mut_option(),
+                        );
+                        retry = Some(Retry::for_connection_establishment_failure(
+                            retry,
+                            error,
+                            op,
+                            self,
+                            server.address.clone(),
+                            is_transaction_op,
+                        )?);
                         continue;
-                    } else {
-                        return Err(err);
                     }
-                }
-            };
+                };
 
-            if !conn.supports_sessions() && session.is_some() {
+            if !connection.supports_sessions() && context.session.is_set() {
                 return Err(ErrorKind::SessionsNotSupported.into());
             }
 
-            if conn.supports_sessions()
-                && session.is_none()
-                && op.supports_sessions()
-                && op.write_concern().is_acknowledged()
+            if connection.supports_sessions() && !context.session.is_set() && op.supports_sessions()
             {
-                implicit_session = Some(ClientSession::new(self.clone(), None, true).await);
-                session = implicit_session.as_mut();
+                context
+                    .session
+                    .set_implicit(ClientSession::new(self.clone(), None, true).await);
             }
 
-            let retryability = self.get_retryability(op, &session, conn.stream_description()?);
-            if retryability == Retryability::None {
-                retry.first_error()?;
+            let retryability = self.get_retryability(
+                op,
+                &context.session.as_ref_mut_option(),
+                connection.stream_description()?,
+            );
+            let overloaded = retry.as_ref().map(|r| r.overloaded).unwrap_or(false);
+            if overloaded && !op.is_backpressure_retryable(self.options())
+                || !overloaded && retryability == Retryability::None
+            {
+                retry::return_last_error(&mut retry)?;
             }
 
-            let txn_number =
-                if let Some(txn_number) = retry.as_ref().and_then(|r| r.prior_txn_number) {
-                    Some(txn_number)
-                } else {
-                    session
-                        .as_mut()
-                        .and_then(|s| s.get_txn_number_for_operation(retryability))
-                };
+            let txn_number = retry::txn_number(&retry).or_else(|| {
+                context
+                    .session
+                    .as_ref_mut_option()
+                    .and_then(|s| s.get_txn_number_for_operation(retryability))
+            });
 
-            let details = match self
+            let execution_result = self
                 .execute_operation_on_connection(
                     op,
-                    &mut conn,
-                    &mut session,
+                    context,
+                    &mut connection,
                     txn_number,
                     retryability,
                     effective_criteria,
                 )
-                .await
-            {
-                Ok(output) => ExecutionDetails {
-                    output,
-                    connection: conn,
-                    implicit_session,
-                },
-                Err(mut err) => {
-                    err.wire_version = conn.stream_description()?.max_wire_version;
+                .await;
+            match execution_result {
+                Ok(output) => {
+                    self.deposit_success_in_token_bucket(retry.is_some()).await;
+                    return Ok(ExecutionDetails { output, connection });
+                }
+                Err(mut error) => {
+                    if retry.is_some() && !error.contains_label(SYSTEM_OVERLOADED_ERROR) {
+                        self.deposit_retry_error_in_token_bucket().await;
+                    }
+
+                    error.wire_version = connection.stream_description()?.max_wire_version;
 
                     // Retryable writes are only supported by storage engines with document-level
                     // locking, so users need to disable retryable writes if using mmapv1.
-                    if let ErrorKind::Command(ref mut command_error) = *err.kind {
+                    if let ErrorKind::Command(ref mut command_error) = *error.kind {
                         if command_error.code == 20
                             && command_error.message.starts_with("Transaction numbers")
                         {
@@ -496,39 +586,28 @@ impl Client {
                         .topology
                         .updater()
                         .handle_application_error(
-                            server_addr.clone(),
-                            err.clone(),
-                            HandshakePhase::after_completion(&conn),
+                            server.address.clone(),
+                            error.clone(),
+                            HandshakePhase::after_completion(&connection),
                         )
                         .await;
-                    // release the connection to be processed by the connection pool
-                    drop(conn);
-                    // release the selected server to decrement its operation count
+
+                    drop(connection);
+                    let server_address = server.address.clone();
                     drop(server);
 
-                    if let Some(r) = retry {
-                        if (err.is_server_error()
-                            || err.is_read_retryable()
-                            || err.is_write_retryable())
-                            && !err.contains_label("NoWritesPerformed")
-                        {
-                            return Err(err);
-                        } else {
-                            return Err(r.first_error);
-                        }
-                    } else if retryability.can_retry_error(&err) {
-                        retry = Some(ExecutionRetry {
-                            prior_txn_number: txn_number,
-                            first_error: err,
-                            first_server: server_addr.clone(),
-                        });
-                        continue;
-                    } else {
-                        return Err(err);
-                    }
+                    retry = Some(Retry::for_execution_failure(
+                        retry,
+                        error,
+                        op,
+                        self,
+                        server_address,
+                        is_transaction_op,
+                        txn_number,
+                    )?);
+                    continue;
                 }
-            };
-            return Ok(details);
+            }
         }
     }
 
@@ -536,8 +615,8 @@ impl Client {
     pub(crate) async fn execute_operation_on_connection<Op: Operation>(
         &self,
         op: &mut Op,
+        context: &mut ExecutionContext<'_>,
         connection: &mut PooledConnection,
-        session: &mut Option<&mut ClientSession>,
         txn_number: Option<i64>,
         retryability: Retryability,
         effective_criteria: SelectionCriteria,
@@ -546,7 +625,7 @@ impl Client {
             let cmd = self.build_command(
                 op,
                 connection,
-                session,
+                context.session.as_ref_mut_option(),
                 txn_number,
                 effective_criteria.clone(),
             )?;
@@ -563,15 +642,6 @@ impl Client {
             let mut message = Message::try_from(cmd)?;
             message.request_id = Some(request_id);
 
-            #[cfg(feature = "opentelemetry")]
-            let span = self.start_command_span(
-                op,
-                &connection_info,
-                connection.stream_description()?,
-                &message,
-                cmd_attrs,
-            );
-
             #[cfg(feature = "in-use-encryption")]
             {
                 let guard = self.inner.csfle.read().await;
@@ -585,13 +655,22 @@ impl Client {
                 }
             }
 
+            #[cfg(feature = "opentelemetry")]
+            let span = self.start_command_span(
+                op,
+                &connection_info,
+                connection.stream_description()?,
+                &mut message,
+                cmd_attrs,
+            );
+
             self.emit_command_event(|| {
                 let command_body = if should_redact {
-                    Document::new()
+                    RawDocumentBuf::new()
                 } else {
-                    message.get_command_document()
+                    message.get_raw_command_document()
                 };
-                CommandEvent::Started(CommandStartedEvent {
+                RawCommandEvent::Started(RawCommandStartedEvent {
                     command: command_body,
                     db: target_db.clone(),
                     command_name: cmd_name.clone(),
@@ -606,7 +685,12 @@ impl Client {
             let command_result = match connection.send_message(message).await {
                 Ok(response) => {
                     match self
-                        .parse_response(op, session, connection.is_sharded()?, &response)
+                        .parse_response(
+                            op,
+                            context.session.as_ref_mut_option(),
+                            connection.is_sharded()?,
+                            &response,
+                        )
                         .await
                     {
                         Ok(()) => Ok(response),
@@ -626,7 +710,7 @@ impl Client {
                             err.redact();
                         }
 
-                        CommandEvent::Failed(CommandFailedEvent {
+                        RawCommandEvent::Failed(CommandFailedEvent {
                             duration,
                             command_name: cmd_name.clone(),
                             failure: err,
@@ -637,31 +721,27 @@ impl Client {
                     })
                     .await;
 
-                    if let Some(ref mut session) = session {
+                    if let Some(session) = context.session.as_ref_mut_option() {
                         if err.is_network_error() {
                             session.mark_dirty();
                         }
                     }
 
                     err.add_labels_and_update_pin(
-                        Some(connection.stream_description()?),
-                        session,
-                        Some(retryability),
+                        retryability,
+                        context.session.as_ref_mut_option(),
                     );
-
                     op.handle_error(err)
                 }
                 Ok(response) => {
                     self.emit_command_event(|| {
                         let reply = if should_redact {
-                            Document::new()
+                            RawDocumentBuf::new()
                         } else {
-                            response
-                                .body()
-                                .unwrap_or_else(|e| doc! { "deserialization error": e.to_string() })
+                            response.raw_body().to_owned()
                         };
 
-                        CommandEvent::Succeeded(CommandSucceededEvent {
+                        RawCommandEvent::Succeeded(RawCommandSucceededEvent {
                             duration,
                             reply,
                             command_name: cmd_name.clone(),
@@ -683,16 +763,16 @@ impl Client {
                         }
                     };
 
-                    let context = ExecutionContext {
+                    let resp_context = ResponseContext {
                         connection,
-                        session: session.as_deref_mut(),
+                        session: context.session.as_ref_mut_option(),
                         effective_criteria: effective_criteria.clone(),
                     };
 
                     let handle_result = match Op::ZERO_COPY {
-                        true => op.handle_response(Cow::Owned(response), context).await,
+                        true => op.handle_response(Cow::Owned(response), resp_context).await,
                         false => op
-                            .handle_response(Cow::Borrowed(&response), context)
+                            .handle_response(Cow::Borrowed(&response), resp_context)
                             .await
                             .map_err(|e| e.with_server_response(&response)),
                     };
@@ -700,9 +780,8 @@ impl Client {
                         Ok(op_out) => Ok(op_out),
                         Err(mut err) => {
                             err.add_labels_and_update_pin(
-                                Some(connection.stream_description()?),
-                                session,
-                                Some(retryability),
+                                retryability,
+                                context.session.as_ref_mut_option(),
                             );
                             Err(err)
                         }
@@ -731,7 +810,7 @@ impl Client {
         &self,
         op: &mut T,
         connection: &mut PooledConnection,
-        session: &mut Option<&mut ClientSession>,
+        mut session: Option<&mut ClientSession>,
         txn_number: Option<i64>,
         effective_criteria: SelectionCriteria,
     ) -> Result<crate::cmap::Command> {
@@ -748,10 +827,8 @@ impl Client {
             &effective_criteria,
         );
 
-        match session {
-            Some(ref mut session)
-                if op.supports_sessions() && op.write_concern().is_acknowledged() =>
-            {
+        match &mut session {
+            Some(session) if op.supports_sessions() => {
                 cmd.set_session(session);
                 if let Some(txn_number) = txn_number {
                     cmd.set_txn_number(txn_number);
@@ -784,7 +861,7 @@ impl Client {
                         session.transaction.state,
                         TransactionState::None | TransactionState::Starting
                     )
-                    && op.read_concern().supported()
+                    && (op.read_concern().supported() || op.is_after_cluster_time_write())
                 {
                     cmd.set_after_cluster_time(session);
                 }
@@ -803,16 +880,17 @@ impl Client {
                             }
                         }
                         if self.is_load_balanced() {
-                            session.pin_connection(connection.pin()?);
+                            // The connection is already pinned if a retry is being performed.
+                            if !connection.is_pinned() {
+                                session.pin_connection(connection.pin()?);
+                            }
                         } else if is_sharded {
                             session.pin_mongos(connection.address().clone());
                         }
-                        session.transaction.state = TransactionState::InProgress;
                     }
                     TransactionState::InProgress => cmd.set_autocommit(),
                     TransactionState::Committed { .. } | TransactionState::Aborted => {
                         cmd.set_autocommit();
-
                         // Append the recovery token to the command if we are committing or aborting
                         // on a sharded transaction.
                         if is_sharded {
@@ -825,18 +903,9 @@ impl Client {
                 }
                 session.update_last_use();
             }
-            Some(ref session) if !op.supports_sessions() && !session.is_implicit() => {
+            Some(session) if !op.supports_sessions() && !session.is_implicit() => {
                 return Err(ErrorKind::InvalidArgument {
                     message: format!("{} does not support sessions", cmd.name),
-                }
-                .into());
-            }
-            Some(ref session)
-                if !op.write_concern().is_acknowledged() && !session.is_implicit() =>
-            {
-                return Err(ErrorKind::InvalidArgument {
-                    message: "Cannot use ClientSessions with unacknowledged write concern"
-                        .to_string(),
                 }
                 .into());
             }
@@ -912,7 +981,7 @@ impl Client {
     async fn parse_response<T: Operation>(
         &self,
         op: &T,
-        session: &mut Option<&mut ClientSession>,
+        mut session: Option<&mut ClientSession>,
         is_sharded: bool,
         response: &RawCommandResponse,
     ) -> Result<()> {
@@ -928,7 +997,7 @@ impl Client {
                 return Err(ErrorKind::InvalidResponse {
                     message: "missing 'ok' value in response".to_string(),
                 }
-                .into())
+                .into());
             }
         };
 
@@ -940,11 +1009,11 @@ impl Client {
 
         let at_cluster_time = op.extract_at_cluster_time(raw_doc)?;
 
-        self.update_cluster_time(cluster_time, at_cluster_time, session)
+        self.update_cluster_time(cluster_time, at_cluster_time, session.as_deref_mut())
             .await;
 
         if let (Some(session), Some(ts)) = (
-            session.as_mut(),
+            &mut session,
             raw_doc
                 .get("operationTime")?
                 .and_then(RawBsonRef::as_timestamp),
@@ -953,7 +1022,7 @@ impl Client {
         }
 
         if ok == 1 {
-            if let Some(ref mut session) = session {
+            if let Some(session) = &mut session {
                 if is_sharded && session.in_transaction() {
                     let recovery_token = raw_doc
                         .get("recoveryToken")?
@@ -977,6 +1046,27 @@ impl Client {
         }
     }
 
+    pub(crate) fn is_load_balanced(&self) -> bool {
+        self.inner.options.load_balanced.unwrap_or(false)
+    }
+
+    pub(crate) fn pin_connection_for_cursor(
+        &self,
+        info: &CursorInformation,
+        conn: &mut PooledConnection,
+        session: Option<&mut ClientSession>,
+    ) -> Result<Option<PinnedConnectionHandle>> {
+        if let Some(handle) = session.and_then(|s| s.transaction.pinned_connection()) {
+            // Cursor operations on a transaction share the same pinned connection.
+            Ok(Some(handle.replicate()))
+        } else if self.is_load_balanced() && info.id != 0 {
+            // Cursor operations on load balanced topologies always pin connections.
+            Ok(Some(conn.pin()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn select_data_bearing_server(&self, operation_name: &str) -> Result<()> {
         let topology_type = self.inner.topology.watcher().topology_type();
         let criteria = SelectionCriteria::Predicate(Arc::new(move |server_info| {
@@ -987,7 +1077,7 @@ impl Client {
         let _ = self
             .select_server(
                 Some(&criteria),
-                &[],
+                None,
                 crate::client::OpSelectionInfo::new(operation_name),
             )
             .await?;
@@ -1020,12 +1110,6 @@ impl Client {
         session: &Option<&mut ClientSession>,
         stream_description: &StreamDescription,
     ) -> Retryability {
-        // commitTransaction and abortTransaction are always retried, regardless of the value of
-        // retry_writes.
-        if op.name() == CommitTransaction::NAME || op.name() == AbortTransaction::NAME {
-            return Retryability::Write;
-        }
-
         if session
             .as_ref()
             .is_some_and(|session| session.in_transaction())
@@ -1033,7 +1117,7 @@ impl Client {
             return Retryability::None;
         }
 
-        match op.retryability().with_options(self.options()) {
+        match op.retryability(self.options()) {
             Retryability::Write if stream_description.supports_retryable_writes() => {
                 Retryability::Write
             }
@@ -1047,7 +1131,7 @@ impl Client {
         &self,
         cluster_time: Option<ClusterTime>,
         at_cluster_time: Option<Timestamp>,
-        session: &mut Option<&mut ClientSession>,
+        mut session: Option<&mut ClientSession>,
     ) {
         if let Some(ref cluster_time) = cluster_time {
             self.inner
@@ -1055,13 +1139,13 @@ impl Client {
                 .updater()
                 .advance_cluster_time(cluster_time.clone())
                 .await;
-            if let Some(ref mut session) = session {
+            if let Some(session) = &mut session {
                 session.advance_cluster_time(cluster_time)
             }
         }
 
         if let Some(timestamp) = at_cluster_time {
-            if let Some(ref mut session) = session {
+            if let Some(session) = &mut session {
                 session.snapshot_time = Some(timestamp);
             }
         }
@@ -1069,7 +1153,7 @@ impl Client {
 }
 
 async fn get_connection<T: Operation>(
-    session: &Option<&mut ClientSession>,
+    session: Option<&ClientSession>,
     op: &T,
     pool: &ConnectionPool,
 ) -> Result<PooledConnection> {
@@ -1088,30 +1172,25 @@ async fn get_connection<T: Operation>(
 }
 
 impl Error {
-    /// Adds the necessary labels to this Error, and unpins the session if needed.
+    /// Adds the necessary labels to this error, and unpins the session if needed.
     ///
-    /// A TransientTransactionError label should be added if a transaction is in progress and the
-    /// error is a network or server selection error.
+    /// A "TransientTransactionError" label is added if a transaction is in progress and the error
+    /// is a network or server selection error.
     ///
-    /// On a pre-4.4 connection, a RetryableWriteError label should be added to any write-retryable
-    /// error. On a 4.4+ connection, a label should only be added to network errors. Regardless of
-    /// server version, a label should only be added if the `retry_writes` client option is not set
-    /// to `false`, the operation during which the error occured is write-retryable, and a
-    /// TransientTransactionError label has not already been added.
+    /// A "RetryableWriteError" label is added to network errors if the `retry_writes` client option
+    /// was not set to false, the operation during which the error occured is write-retryable,
+    /// and a "TransientTransactionError" label has not already been added.
     ///
-    /// If the TransientTransactionError or UnknownTransactionCommitResult labels are added, the
-    /// ClientSession should be unpinned.
+    /// If a "TransientTransactionError" or "UnknownTransactionCommitResult" label is added, the
+    /// session should be unpinned.
     fn add_labels_and_update_pin(
         &mut self,
-        stream_description: Option<&StreamDescription>,
-        session: &mut Option<&mut ClientSession>,
-        retryability: Option<Retryability>,
+        retryability: Retryability,
+        session: Option<&mut ClientSession>,
     ) {
         let transaction_state = session.as_ref().map_or(&TransactionState::None, |session| {
             &session.transaction.state
         });
-        let max_wire_version = stream_description.and_then(|sd| sd.max_wire_version);
-        let server_type = stream_description.map(|sd| sd.initial_server_type);
 
         match transaction_state {
             TransactionState::Starting | TransactionState::InProgress => {
@@ -1120,74 +1199,31 @@ impl Error {
                 }
             }
             TransactionState::Committed { .. } => {
-                if let Some(max_wire_version) = max_wire_version {
-                    if self.should_add_retryable_write_label(max_wire_version, server_type) {
-                        self.add_label(RETRYABLE_WRITE_ERROR);
-                    }
+                if self.should_add_retryable_write_label() {
+                    self.add_label(RETRYABLE_WRITE_ERROR);
                 }
                 if self.should_add_unknown_transaction_commit_result_label() {
                     self.add_label(UNKNOWN_TRANSACTION_COMMIT_RESULT);
                 }
             }
             TransactionState::Aborted => {
-                if let Some(max_wire_version) = max_wire_version {
-                    if self.should_add_retryable_write_label(max_wire_version, server_type) {
-                        self.add_label(RETRYABLE_WRITE_ERROR);
-                    }
+                if self.should_add_retryable_write_label() {
+                    self.add_label(RETRYABLE_WRITE_ERROR);
                 }
             }
             TransactionState::None => {
-                if retryability == Some(Retryability::Write) {
-                    if let Some(max_wire_version) = max_wire_version {
-                        if self.should_add_retryable_write_label(max_wire_version, server_type) {
-                            self.add_label(RETRYABLE_WRITE_ERROR);
-                        }
-                    }
+                if retryability == Retryability::Write && self.should_add_retryable_write_label() {
+                    self.add_label(RETRYABLE_WRITE_ERROR);
                 }
             }
         }
 
-        if let Some(ref mut session) = session {
+        if let Some(session) = session {
             if self.contains_label(TRANSIENT_TRANSACTION_ERROR)
                 || self.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT)
             {
                 session.unpin();
             }
-        }
-    }
-}
-
-struct ExecutionDetails<T: Operation> {
-    output: T::O,
-    connection: PooledConnection,
-    implicit_session: Option<ClientSession>,
-}
-
-#[derive(Debug)]
-struct ExecutionRetry {
-    prior_txn_number: Option<i64>,
-    first_error: Error,
-    first_server: ServerAddress,
-}
-
-trait RetryHelper {
-    fn first_error(&mut self) -> Result<()>;
-}
-
-impl RetryHelper for Option<ExecutionRetry> {
-    fn first_error(&mut self) -> Result<()> {
-        match self.take() {
-            Some(r) => Err(r.first_error),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Feature<&crate::options::WriteConcern> {
-    fn is_acknowledged(&self) -> bool {
-        match self {
-            Feature::Set(wc) => wc.is_acknowledged(),
-            _ => true,
         }
     }
 }

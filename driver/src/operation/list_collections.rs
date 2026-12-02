@@ -2,14 +2,14 @@ use crate::{
     bson::rawdoc,
     bson_compat::{cstr, CStr},
     cmap::{Command, RawCommandResponse, StreamDescription},
-    cursor::CursorSpecification,
+    cursor::common::CursorSpecification,
     error::Result,
-    operation::{OperationWithDefaults, Retryability},
-    options::{ListCollectionsOptions, ReadPreference, SelectionCriteria},
+    operation::{Base, BaseOperation, OperationImpl, Retryability},
+    options::{ClientOptions, ListCollectionsOptions, ReadPreference, SelectionCriteria},
     Database,
 };
 
-use super::{append_options_to_raw_document, ExecutionContext};
+use super::{append_options_to_raw_document, ResponseContext};
 
 #[derive(Debug)]
 pub(crate) struct ListCollections {
@@ -32,7 +32,7 @@ impl ListCollections {
     }
 }
 
-impl OperationWithDefaults for ListCollections {
+impl BaseOperation for ListCollections {
     type O = CursorSpecification;
 
     const NAME: &'static CStr = cstr!("listCollections");
@@ -60,7 +60,7 @@ impl OperationWithDefaults for ListCollections {
     fn handle_response_cow<'a>(
         &'a self,
         response: std::borrow::Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
+        context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         CursorSpecification::new(
             response.into_owned(),
@@ -79,8 +79,8 @@ impl OperationWithDefaults for ListCollections {
         super::Feature::Set(&SelectionCriteria::ReadPreference(ReadPreference::Primary))
     }
 
-    fn retryability(&self) -> Retryability {
-        Retryability::Read
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        Retryability::read(options)
     }
 
     fn target(&self) -> super::OperationTarget {
@@ -89,6 +89,10 @@ impl OperationWithDefaults for ListCollections {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for ListCollections {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

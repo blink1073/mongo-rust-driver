@@ -3,14 +3,14 @@ use std::convert::TryInto;
 use serde::Deserialize;
 
 use crate::{
-    bson::{doc, Document, RawDocument},
-    cmap::{Command, RawCommandResponse, StreamDescription},
+    bson::{doc, Document},
+    cmap::RawCommandResponse,
     error::{Error, ErrorKind, Result},
-    operation::{aggregate::Aggregate, Operation},
-    options::{AggregateOptions, CountOptions, SelectionCriteria},
+    operation::{aggregate::Aggregate, OperationImpl, Wrapped, WrappedOperation},
+    options::{AggregateOptions, ClientOptions, CountOptions},
 };
 
-use super::{ExecutionContext, Retryability, SingleCursorResult};
+use super::{ResponseContext, Retryability, SingleCursorResult};
 
 pub(crate) struct CountDocuments {
     aggregate: Aggregate,
@@ -72,28 +72,23 @@ impl CountDocuments {
     }
 }
 
-impl Operation for CountDocuments {
+impl WrappedOperation for CountDocuments {
+    type Wrapped = Aggregate;
     type O = u64;
-
-    const NAME: &'static crate::bson_compat::CStr = Aggregate::NAME;
-
     const ZERO_COPY: bool = false;
 
-    fn build(&mut self, description: &StreamDescription) -> Result<Command> {
-        self.aggregate.build(description)
+    fn wrapped(&self) -> &Self::Wrapped {
+        &self.aggregate
     }
 
-    fn extract_at_cluster_time(
-        &self,
-        response: &RawDocument,
-    ) -> Result<Option<crate::bson::Timestamp>> {
-        self.aggregate.extract_at_cluster_time(response)
+    fn wrapped_mut(&mut self) -> &mut Self::Wrapped {
+        &mut self.aggregate
     }
 
     fn handle_response<'a>(
         &'a self,
         response: std::borrow::Cow<'a, RawCommandResponse>,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> crate::BoxFuture<'a, Result<Self::O>> {
         use futures_util::FutureExt;
         async move {
@@ -103,52 +98,20 @@ impl Operation for CountDocuments {
         .boxed()
     }
 
-    fn selection_criteria(&self) -> super::Feature<&SelectionCriteria> {
-        self.aggregate.selection_criteria()
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        Retryability::read(options)
     }
 
-    fn retryability(&self) -> Retryability {
-        Retryability::Read
-    }
-
-    fn target(&self) -> super::OperationTarget {
-        self.aggregate.target()
-    }
-
-    fn read_concern(&self) -> super::Feature<&crate::options::ReadConcern> {
-        self.aggregate.read_concern()
-    }
-
-    fn handle_error(&self, error: Error) -> Result<Self::O> {
-        Err(error)
-    }
-
-    fn write_concern(&self) -> super::Feature<&crate::options::WriteConcern> {
-        self.aggregate.write_concern()
-    }
-
-    fn supports_sessions(&self) -> bool {
-        self.aggregate.supports_sessions()
-    }
-
-    fn update_for_retry(&mut self) {
-        self.aggregate.update_for_retry();
-    }
-
-    fn override_criteria(&self) -> super::OverrideCriteriaFn {
-        self.aggregate.override_criteria()
-    }
-
-    fn pinned_connection(&self) -> Option<&crate::cmap::conn::PinnedConnectionHandle> {
-        self.aggregate.pinned_connection()
-    }
-
-    fn name(&self) -> &crate::bson_compat::CStr {
-        self.aggregate.name()
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+        options.retry_reads != Some(false)
     }
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for CountDocuments {
+    type Kind = Wrapped;
 }
 
 #[cfg(feature = "opentelemetry")]

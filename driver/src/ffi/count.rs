@@ -54,9 +54,9 @@ unsafe fn parse_count_options(
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::coll::options::CountOptions> {
     let mut options = crate::coll::options::CountOptions::default();
-    options.read_concern = ctx.read_concern();
+    options.read_concern = ctx.read_concern()?;
     options.selection_criteria = ctx
-        .read_preference()
+        .read_preference()?
         .map(crate::options::SelectionCriteria::ReadPreference);
 
     if opts.is_null() {
@@ -98,9 +98,9 @@ unsafe fn parse_estimated_options(
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::coll::options::EstimatedDocumentCountOptions> {
     let mut options = crate::coll::options::EstimatedDocumentCountOptions::default();
-    options.read_concern = ctx.read_concern();
+    options.read_concern = ctx.read_concern()?;
     options.selection_criteria = ctx
-        .read_preference()
+        .read_preference()?
         .map(crate::options::SelectionCriteria::ReadPreference);
 
     if opts.is_null() {
@@ -128,7 +128,7 @@ unsafe fn parse_estimated_options(
 /// - `filter` may be null (counts all documents) or a valid BSON document pointer
 /// - `opts` may be null (use defaults)
 /// - `ctx` may be null (no session/read concern)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_count_documents(
     client: *mut MongoClient,
     ctx: *const OperationContext,
@@ -197,7 +197,7 @@ pub unsafe extern "C" fn mongo_count_documents(
 /// - `db_name`, `coll_name` must be valid null-terminated C strings
 /// - `opts` may be null (use defaults)
 /// - `ctx` may be null (no read concern/read preference)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mongo_estimated_document_count(
     client: *mut MongoClient,
     ctx: *const OperationContext,

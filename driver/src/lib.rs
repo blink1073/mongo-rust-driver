@@ -11,11 +11,13 @@
     clippy::cognitive_complexity,
     clippy::float_cmp,
     clippy::match_like_matches_macro,
-    clippy::derive_partial_eq_without_eq
+    clippy::derive_partial_eq_without_eq,
+    // The 2024 edition makes let chains available, so this now fires on every nested `if let`.
+    clippy::collapsible_if
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(test, type_length_limit = "80000000")]
-#![doc(html_root_url = "https://docs.rs/mongodb/3.5.0")]
+#![doc(html_root_url = "https://docs.rs/mongodb/3.10.1")]
 
 #[macro_use]
 pub mod options;
@@ -44,7 +46,6 @@ pub mod event;
 pub mod ffi;
 pub mod gridfs;
 mod hello;
-pub(crate) mod id_set;
 mod index;
 mod operation;
 #[cfg(feature = "opentelemetry")]
@@ -100,3 +101,26 @@ compile_error!(
     "The feature 'compat-3-3-0' must be enabled to ensure forward compatibility with future \
      versions of this crate."
 );
+
+#[allow(unused)]
+#[cfg(not(feature = "log"))]
+macro_rules! log_warning {
+    ($($arg:tt)+) => {
+        #[cfg(debug_assertions)]
+        {
+            eprint!("WARNING: ");
+            eprintln!($($arg)+);
+        }
+    }
+}
+
+#[allow(unused)]
+#[cfg(feature = "log")]
+macro_rules! log_warning {
+    ($($arg:tt)+) => {
+        log::warn!($($arg)+);
+    }
+}
+
+#[allow(unused)]
+use log_warning;

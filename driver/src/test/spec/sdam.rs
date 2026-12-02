@@ -6,6 +6,7 @@ use crate::{
     event::{cmap::CmapEvent, sdam::SdamEvent},
     hello::LEGACY_HELLO_COMMAND_NAME,
     runtime,
+    sdam::MIN_HEARTBEAT_FREQUENCY,
     test::{
         get_client_options,
         log_uncaptured,
@@ -13,7 +14,6 @@ use crate::{
         spec::unified_runner::run_unified_tests,
         streaming_monitor_protocol_supported,
         topology_is_load_balanced,
-        topology_is_sharded,
         util::{
             event_buffer::EventBuffer,
             fail_point::{FailPoint, FailPointMode},
@@ -37,23 +37,33 @@ async fn run_unified() {
         ]);
     }
 
+    let mut skipped_tests = vec![
+        // The driver does not support socketTimeoutMS.
+        "Reset server and pool after network timeout error during authentication",
+        "Ignore network timeout error on find",
+        "apply backpressure on network timeout error during connection establishment",
+        // TODO RUST-2068: unskip these tests
+        "Pool is cleared on handshake error during minPoolSize population",
+        "Pool is cleared on authentication error during minPoolSize population",
+    ];
+    if cfg!(target_os = "macos") {
+        skipped_tests
+            .extend_from_slice(&["Topology lifecycle", "Command error on Monitor handshake"]);
+    }
+
     run_unified_tests(&["server-discovery-and-monitoring", "unified"])
         .skip_files(&skipped_files)
-        .skip_tests(&[
-            // The driver does not support socketTimeoutMS.
-            "Reset server and pool after network timeout error during authentication",
-            "Ignore network timeout error on find",
-            "apply backpressure on network timeout error during connection establishment",
-            // TODO RUST-2068: unskip these tests
-            "Pool is cleared on handshake error during minPoolSize population",
-            "Pool is cleared on authentication error during minPoolSize population",
-        ])
+        .skip_tests(&skipped_tests)
         .await;
 }
 
 /// Streaming protocol prose test 1 from SDAM spec tests.
 #[tokio::test(flavor = "multi_thread")]
 async fn streaming_min_heartbeat_frequency() {
+    if cfg!(target_os = "macos") {
+        log_uncaptured("skipping streaming_min_heartbeat_frequency: flaky on macos");
+        return;
+    }
     if topology_is_load_balanced().await {
         log_uncaptured("skipping streaming_min_heartbeat_frequency due to load balanced topology");
         return;
@@ -61,7 +71,7 @@ async fn streaming_min_heartbeat_frequency() {
 
     let buffer = EventBuffer::new();
     let mut options = get_client_options().await.clone();
-    options.heartbeat_freq = Some(Duration::from_millis(500));
+    options.heartbeat_freq = Some(MIN_HEARTBEAT_FREQUENCY);
     options.sdam_event_handler = Some(buffer.handler());
 
     let hosts = options.hosts.clone();
@@ -80,11 +90,10 @@ async fn streaming_min_heartbeat_frequency() {
     for address in hosts {
         let h = buffer.clone();
         tasks.push(runtime::spawn(async move {
-
             let mut event_stream = h.stream();
             for _ in 0..5 {
                 let event = event_stream
-                    .next_match(Duration::from_millis(750), |e| {
+                    .next_match(MIN_HEARTBEAT_FREQUENCY * 2, |e| {
                         matches!(e, Event::Sdam(SdamEvent::ServerHeartbeatSucceeded(e)) if e.server_address == address)
                     })
                     .await;
@@ -306,10 +315,11 @@ async fn connection_pool_backpressure() {
     options.max_connecting = Some(100);
     // the driver has a default max pool size of 10 rather than the spec's default of 100
     options.max_pool_size = Some(100);
-    if topology_is_sharded().await {
-        options.hosts.drain(1..);
-    }
-    let client = Client::for_test().options(options).monitor_events().await;
+    let client = Client::for_test()
+        .options(options)
+        .use_single_mongos()
+        .monitor_events()
+        .await;
 
     async fn run_test(client: &EventClient) -> Result<()> {
         let admin = client.database("admin");

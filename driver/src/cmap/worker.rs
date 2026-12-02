@@ -1,6 +1,9 @@
 use tokio::sync::broadcast;
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 use super::options::BackgroundThreadInterval;
 use super::{
     conn::{pooled::PooledConnection, PendingConnection},
@@ -25,6 +28,7 @@ use crate::{
     client::auth::Credential,
     error::{load_balanced_mode_mismatch, Error, ErrorKind, Result},
     event::cmap::{
+        CmapEvent,
         CmapEventEmitter,
         ConnectionClosedEvent,
         ConnectionClosedReason,
@@ -34,11 +38,12 @@ use crate::{
     },
     options::ServerAddress,
     runtime::{self, WorkerHandleListener},
-    sdam::{BroadcastMessage, TopologyUpdater},
+    sdam::{topology::TopologyShutdown, BroadcastMessage, TopologyUpdater},
 };
 
 use std::{
     collections::{HashMap, VecDeque},
+    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
@@ -141,6 +146,9 @@ pub(crate) struct ConnectionPoolWorker {
 
     /// Sender used to broadcast cancellation notices to checked-out connections.
     cancellation_sender: Option<broadcast::Sender<()>>,
+
+    /// Client shutdown handling.
+    shutdown: TopologyShutdown,
 }
 
 impl ConnectionPoolWorker {
@@ -153,6 +161,7 @@ impl ConnectionPoolWorker {
         server_updater: TopologyUpdater,
         event_emitter: CmapEventEmitter,
         options: Option<ConnectionPoolOptions>,
+        shutdown: TopologyShutdown,
     ) -> (PoolManager, ConnectionRequester, PoolGenerationSubscriber) {
         // The CMAP spec indicates that a max idle time of zero means that connections should not be
         // closed due to idleness.
@@ -256,11 +265,12 @@ impl ConnectionPoolWorker {
             server_updater,
             max_connecting,
             cancellation_sender,
+            shutdown,
         };
 
-        runtime::spawn(async move {
+        runtime::spawn(worker.shutdown.tasks.clone().track_future(async move {
             worker.execute().await;
-        });
+        }));
 
         (manager, connection_requester, generation_subscriber)
     }
@@ -270,7 +280,6 @@ impl ConnectionPoolWorker {
     /// emit a pool closed event.
     async fn execute(mut self) {
         let mut maintenance_interval = tokio::time::interval(self.maintenance_frequency);
-        let mut shutdown_ack = None;
 
         loop {
             let task = tokio::select! {
@@ -337,10 +346,6 @@ impl ConnectionPoolWorker {
                     PoolManagementRequest::Broadcast(msg) => {
                         let (msg, ack) = msg.into_parts();
                         match msg {
-                            BroadcastMessage::Shutdown => {
-                                shutdown_ack = Some(ack);
-                                break;
-                            }
                             BroadcastMessage::FillPool => {
                                 crate::runtime::spawn(fill_pool(self.weak_requester.clone(), ack));
                             }
@@ -356,9 +361,16 @@ impl ConnectionPoolWorker {
                 }
             }
 
-            if self.can_service_connection_request() {
-                if let Some(request) = self.wait_queue.pop_front() {
-                    self.check_out(request);
+            // Skip cancelled requests without another wake-up.
+            while self.can_service_connection_request() {
+                let Some(request) = self.wait_queue.pop_front() else {
+                    break;
+                };
+                if request.is_abandoned() {
+                    continue;
+                }
+                if self.check_out(request).is_break() {
+                    break;
                 }
             }
         }
@@ -368,14 +380,10 @@ impl ConnectionPoolWorker {
         }
 
         self.event_emitter.emit_event(|| {
-            PoolClosedEvent {
+            CmapEvent::PoolClosed(PoolClosedEvent {
                 address: self.address.clone(),
-            }
-            .into()
+            })
         });
-        if let Some(tx) = shutdown_ack {
-            tx.acknowledge(());
-        }
     }
 
     fn below_max_connections(&self) -> bool {
@@ -394,11 +402,14 @@ impl ConnectionPoolWorker {
         self.below_max_connections() && self.pending_connection_count < self.max_connecting
     }
 
-    fn check_out(&mut self, request: ConnectionRequest) {
+    /// Returns `Continue` to try the next waiter without another wake-up.
+    fn check_out(&mut self, request: ConnectionRequest) -> ControlFlow<()> {
         if request.is_warm_pool() {
             if self.total_connection_count >= self.min_pool_size.unwrap_or(0) {
-                let _ = request.fulfill(ConnectionRequestResult::PoolWarmed);
-                return;
+                return match request.fulfill(ConnectionRequestResult::PoolWarmed) {
+                    Ok(()) => ControlFlow::Break(()),
+                    Err(_) => ControlFlow::Continue(()),
+                };
             }
         } else {
             // first attempt to check out an available connection
@@ -416,17 +427,7 @@ impl ConnectionPoolWorker {
                 }
 
                 conn.mark_checked_out(self.manager.clone(), self.get_cancellation_receiver());
-                if let Err(request) =
-                    request.fulfill(ConnectionRequestResult::Pooled(Box::new(conn)))
-                {
-                    // checking out thread stopped listening, indicating it hit the WaitQueue
-                    // timeout, so we put connection back into pool.
-                    let mut connection = request.unwrap_pooled_connection();
-                    connection.mark_checked_in();
-                    self.available_connections.push_back(connection);
-                }
-
-                return;
+                return Self::fulfill_checkout(request, conn, &mut self.available_connections);
             }
         }
 
@@ -470,6 +471,23 @@ impl ConnectionPoolWorker {
             // next time a request can be processed.
             self.wait_queue.push_front(request);
         }
+        ControlFlow::Break(())
+    }
+
+    fn fulfill_checkout(
+        request: ConnectionRequest,
+        connection: PooledConnection,
+        available_connections: &mut VecDeque<PooledConnection>,
+    ) -> ControlFlow<()> {
+        if let Err(result) = request.fulfill(ConnectionRequestResult::Pooled(Box::new(connection)))
+        {
+            // The requester cancelled. Return the connection and try the next waiter.
+            let mut connection = result.unwrap_pooled_connection();
+            connection.mark_checked_in();
+            available_connections.push_back(connection);
+            return ControlFlow::Continue(());
+        }
+        ControlFlow::Break(())
     }
 
     fn create_pending_connection(&mut self) -> PendingConnection {
@@ -486,7 +504,7 @@ impl ConnectionPoolWorker {
         };
         self.next_connection_id += 1;
         self.event_emitter
-            .emit_event(|| pending_connection.created_event().into());
+            .emit_event(|| CmapEvent::ConnectionCreated(pending_connection.created_event()));
 
         pending_connection
     }
@@ -516,7 +534,7 @@ impl ConnectionPoolWorker {
 
     fn check_in(&mut self, mut conn: PooledConnection) {
         self.event_emitter
-            .emit_event(|| conn.checked_in_event().into());
+            .emit_event(|| CmapEvent::ConnectionCheckedIn(conn.checked_in_event()));
 
         conn.mark_checked_in();
 
@@ -540,14 +558,14 @@ impl ConnectionPoolWorker {
         }
 
         let was_ready = match (&mut self.generation, service_id) {
-            (PoolGeneration::Normal(gen), None) => {
-                *gen += 1;
+            (PoolGeneration::Normal(generation), None) => {
+                *generation += 1;
                 let prev = std::mem::replace(&mut self.state, PoolState::Paused(cause.clone()));
                 matches!(prev, PoolState::Ready)
             }
             (PoolGeneration::LoadBalanced(gen_map), Some(sid)) => {
-                let gen = gen_map.entry(sid).or_insert(0);
-                *gen += 1;
+                let generation = gen_map.entry(sid).or_insert(0);
+                *generation += 1;
                 true
             }
             (..) => load_balanced_mode_mismatch!(),
@@ -556,12 +574,11 @@ impl ConnectionPoolWorker {
 
         if was_ready {
             self.event_emitter.emit_event(|| {
-                PoolClearedEvent {
+                CmapEvent::PoolCleared(PoolClearedEvent {
                     address: self.address.clone(),
                     service_id,
                     interrupt_in_use_connections,
-                }
-                .into()
+                })
             });
 
             if !matches!(self.generation, PoolGeneration::LoadBalanced(_)) {
@@ -582,10 +599,9 @@ impl ConnectionPoolWorker {
 
         self.state = PoolState::Ready;
         self.event_emitter.emit_event(|| {
-            PoolReadyEvent {
+            CmapEvent::PoolReady(PoolReadyEvent {
                 address: self.address.clone(),
-            }
-            .into()
+            })
         });
     }
 
@@ -710,19 +726,19 @@ async fn establish_connection(
                 )
                 .await;
             event_emitter.emit_event(|| {
-                ConnectionClosedEvent {
+                CmapEvent::ConnectionClosed(ConnectionClosedEvent {
                     address,
                     reason: ConnectionClosedReason::Error,
                     connection_id,
                     #[cfg(feature = "tracing-unstable")]
                     error: Some(e.cause.clone()),
-                }
-                .into()
+                    service_id: None,
+                })
             });
             manager.handle_connection_failed();
         }
         Ok(ref mut connection) => {
-            event_emitter.emit_event(|| connection.ready_event().into());
+            event_emitter.emit_event(|| CmapEvent::ConnectionReady(connection.ready_event()));
         }
     }
 

@@ -1,10 +1,7 @@
-use std::{
-    collections::HashSet,
-    convert::TryFrom,
-    io::{Read, Write},
-};
+use std::{collections::HashSet, convert::TryFrom, io::Write};
 
 use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[cfg(feature = "bson-3")]
 use crate::bson_compat::RawBsonRefExt as _;
@@ -23,7 +20,6 @@ use crate::{
     checked::Checked,
     cmap::Command,
     error::{Error, ErrorKind, Result},
-    runtime::SyncLittleEndianRead,
 };
 
 /// Coerce numeric types into an `i64` if it would be lossless to do so. If this Bson is not numeric
@@ -34,19 +30,6 @@ pub(crate) fn get_int(val: &Bson) -> Option<i64> {
         Bson::Int32(i) => Some(i64::from(i)),
         Bson::Int64(i) => Some(i),
         Bson::Double(f) if (f - (f as i64 as f64)).abs() <= f64::EPSILON => Some(f as i64),
-        _ => None,
-    }
-}
-
-/// Coerce numeric types into an `f64` if it would be lossless to do so. If this Bson is not numeric
-/// or the conversion would be lossy (e.g. 1.5 -> 1), this returns `None`.
-#[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
-pub(crate) fn get_double(val: &Bson) -> Option<f64> {
-    match *val {
-        Bson::Int32(i) => Some(f64::from(i)),
-        Bson::Int64(i) if i == i as f64 as i64 => Some(i as f64),
-        Bson::Double(f) => Some(f),
         _ => None,
     }
 }
@@ -95,6 +78,15 @@ pub(crate) fn get_u64(val: &Bson) -> Option<u64> {
         Bson::Double(f) if (f - (round_clamp::<u64>(f) as f64)).abs() <= f64::EPSILON => {
             Some(round_clamp(f))
         }
+        _ => None,
+    }
+}
+
+pub(crate) fn get_u64_raw(val: &RawBsonRef) -> Option<u64> {
+    match val {
+        RawBsonRef::Int32(i) => get_u64(&Bson::Int32(*i)),
+        RawBsonRef::Int64(i) => get_u64(&Bson::Int64(*i)),
+        RawBsonRef::Double(i) => get_u64(&Bson::Double(*i)),
         _ => None,
     }
 }
@@ -199,15 +191,16 @@ fn num_decimal_digits(mut n: usize) -> usize {
 }
 
 /// Read a document's raw BSON bytes from the provided reader.
-pub(crate) fn read_document_bytes<R: Read>(mut reader: R) -> Result<Vec<u8>> {
-    let length = Checked::new(reader.read_i32_sync()?);
+pub(crate) async fn read_document_bytes<R: AsyncRead + Unpin>(mut reader: R) -> Result<Vec<u8>> {
+    let length = Checked::new(reader.read_i32_le().await?);
 
     let mut bytes = Vec::with_capacity(length.try_into()?);
     bytes.write_all(&length.try_into::<u32>()?.to_le_bytes())?;
 
     reader
         .take((length - 4).try_into()?)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .await?;
 
     Ok(bytes)
 }
@@ -325,33 +318,166 @@ pub(crate) mod option_u64_as_i64 {
 /// Truncates the given string at the closest UTF-8 character boundary >= the provided length.
 /// If the new length is >= the current length, does nothing.
 #[cfg(any(feature = "tracing-unstable", feature = "opentelemetry"))]
-pub(crate) fn truncate_on_char_boundary(s: &mut String, new_len: usize) {
+#[must_use]
+pub(crate) fn truncate_on_char_boundary(s: &mut String, new_len: usize) -> bool {
     let original_len = s.len();
-    if original_len > new_len {
-        // to avoid generating invalid UTF-8, find the first index >= max_length_bytes that is
-        // the end of a character.
-        // TODO: RUST-1496 we should use ceil_char_boundary here but it's currently nightly-only.
-        // see: https://doc.rust-lang.org/std/string/struct.String.html#method.ceil_char_boundary
-        let mut truncate_index = new_len;
-        // is_char_boundary returns true when the provided value == the length of the string, so
-        // if we reach the end of the string this loop will terminate.
-        while !s.is_char_boundary(truncate_index) {
-            truncate_index += 1;
-        }
-        s.truncate(truncate_index);
-        // due to the "rounding up" behavior we might not actually end up truncating anything.
-        // if we did, spec requires we add a trailing "...".
-        if truncate_index < original_len {
-            s.push_str("...")
-        }
+    if new_len >= original_len {
+        return false;
     }
+
+    // to avoid generating invalid UTF-8, find the first index >= max_length_bytes that is
+    // the end of a character.
+    // TODO: RUST-1496 we should use ceil_char_boundary here but it's currently nightly-only.
+    // see: https://doc.rust-lang.org/std/string/struct.String.html#method.ceil_char_boundary
+    let mut truncate_index = new_len;
+    // is_char_boundary returns true when the provided value == the length of the string, so
+    // if we reach the end of the string this loop will terminate.
+    while !s.is_char_boundary(truncate_index) {
+        truncate_index += 1;
+    }
+    s.truncate(truncate_index);
+    // due to the "rounding up" behavior we might not actually end up truncating anything.
+    truncate_index < original_len
+}
+
+#[cfg(feature = "tracing-unstable")]
+pub(crate) fn rawdoc_to_json_str(
+    doc: &crate::bson::RawDocument,
+    max_length_bytes: usize,
+) -> Result<String> {
+    rawdoc_to_json_str_inner(doc, max_length_bytes, false)
+}
+
+#[cfg(feature = "opentelemetry")]
+pub(crate) fn rawdoc_to_json_str_otel(
+    doc: &crate::bson::RawDocument,
+    max_length_bytes: usize,
+) -> Result<String> {
+    rawdoc_to_json_str_inner(doc, max_length_bytes, true)
 }
 
 #[cfg(any(feature = "tracing-unstable", feature = "opentelemetry"))]
-pub(crate) fn doc_to_json_str(doc: crate::bson::Document, max_length_bytes: usize) -> String {
-    let mut ext_json = Bson::Document(doc).into_relaxed_extjson().to_string();
-    truncate_on_char_boundary(&mut ext_json, max_length_bytes);
-    ext_json
+pub(crate) fn doc_err(e: Error) -> String {
+    serde_json::json!({
+        "serialization error": e.to_string()
+    })
+    .to_string()
+}
+
+#[cfg(any(feature = "tracing-unstable", feature = "opentelemetry"))]
+fn push_trunc(out: &mut String, max: usize, s: &str) -> bool {
+    let new_len = out.len().saturating_add(s.len());
+    if new_len <= max {
+        out.push_str(s);
+        return false;
+    }
+
+    let delta = max.abs_diff(new_len);
+    let new_len = s.len().saturating_sub(delta);
+    let mut s = s.to_owned();
+    let _ = truncate_on_char_boundary(&mut s, new_len);
+    out.push_str(&s);
+    out.push_str("...");
+    true
+}
+
+#[cfg(any(feature = "tracing-unstable", feature = "opentelemetry"))]
+macro_rules! push_trunc {
+    ($out:expr, $max:expr, $s:expr) => {{
+        if push_trunc(&mut $out, $max, $s) {
+            return Ok($out);
+        }
+    }};
+}
+
+#[cfg(any(feature = "tracing-unstable", feature = "opentelemetry"))]
+fn rawdoc_to_json_str_inner(
+    doc: &crate::bson::RawDocument,
+    max_length_bytes: usize,
+    otel: bool,
+) -> Result<String> {
+    use crate::bson_compat::cstr;
+
+    let mut out = String::new();
+    let mut stack = vec![]; // [(iter, is_array)]
+    let mut current = doc.iter_elements();
+    let mut is_array = false;
+    let mut is_first = true;
+    push_trunc!(out, max_length_bytes, "{");
+    'outer: loop {
+        while let Some(elt) = current.next() {
+            let elt = elt?;
+            let value = elt.value()?;
+            // The opentelemetry spec requires omitting some toplevel fields.
+            if otel && stack.is_empty() {
+                if [
+                    cstr!("lsid"),
+                    cstr!("$db"),
+                    cstr!("$clusterTime"),
+                    cstr!("signature"),
+                ]
+                .iter()
+                .any(|k| *k == elt.key())
+                {
+                    continue;
+                }
+            }
+
+            if !is_first {
+                push_trunc!(out, max_length_bytes, ",");
+            }
+            is_first = false;
+
+            if !is_array {
+                let key = serde_json::Value::String(
+                    crate::bson_compat::cstr_to_str(elt.key()).to_owned(),
+                )
+                .to_string();
+                push_trunc!(out, max_length_bytes, &key);
+                push_trunc!(out, max_length_bytes, ":");
+            }
+            match value {
+                RawBsonRef::Document(d) => {
+                    push_trunc!(out, max_length_bytes, "{");
+                    let mut tmp = d.iter_elements();
+                    std::mem::swap(&mut current, &mut tmp);
+                    stack.push((tmp, is_array));
+                    is_array = false;
+                    is_first = true;
+                    continue 'outer;
+                }
+                RawBsonRef::Array(a) => {
+                    push_trunc!(out, max_length_bytes, "[");
+                    // bson 2.x doesn't have .iter_elements() on RawArray, so we have to jump
+                    // through some hoops...
+                    let mut tmp =
+                        crate::bson::RawDocument::from_bytes(a.as_bytes())?.iter_elements();
+                    std::mem::swap(&mut current, &mut tmp);
+                    stack.push((tmp, is_array));
+                    is_array = true;
+                    is_first = true;
+                    continue 'outer;
+                }
+                _ => {
+                    let parsed: Bson = value.try_into()?;
+                    push_trunc!(
+                        out,
+                        max_length_bytes,
+                        &parsed.into_relaxed_extjson().to_string()
+                    );
+                }
+            }
+        }
+        push_trunc!(out, max_length_bytes, if is_array { "]" } else { "}" });
+        let Some(outer) = stack.pop() else {
+            break;
+        };
+        current = outer.0;
+        is_array = outer.1;
+        is_first = false;
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]

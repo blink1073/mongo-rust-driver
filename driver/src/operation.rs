@@ -25,7 +25,7 @@ pub(crate) mod run_cursor_command;
 mod search_index;
 mod update;
 
-use std::{borrow::Cow, fmt::Debug, ops::Deref};
+use std::{borrow::Cow, fmt::Debug};
 
 use bson::{RawBsonRef, RawDocument, RawDocumentBuf, Timestamp};
 use futures_util::FutureExt;
@@ -35,23 +35,14 @@ use crate::{
     bson::{self, Bson, Document},
     bson_compat::CStr,
     bson_util::{self, extend_raw_document_buf},
-    client::{ClusterTime, HELLO_COMMAND_NAMES, REDACTED_COMMANDS},
+    client::{ClusterTime, Retry, HELLO_COMMAND_NAMES, REDACTED_COMMANDS},
     cmap::{
         conn::{pooled::PooledConnection, PinnedConnectionHandle},
         Command,
         RawCommandResponse,
         StreamDescription,
     },
-    error::{
-        CommandError,
-        Error,
-        ErrorKind,
-        IndexedWriteError,
-        InsertManyError,
-        Result,
-        WriteConcernError,
-        WriteFailure,
-    },
+    error::{CommandError, Error, ErrorKind, Result},
     options::{ClientOptions, ReadConcern, WriteConcern},
     selection_criteria::SelectionCriteria,
     BoxFuture,
@@ -75,7 +66,6 @@ pub(crate) use list_indexes::ListIndexes;
 pub(crate) use search_index::{CreateSearchIndexes, DropSearchIndex, UpdateSearchIndex};
 pub(crate) use update::{Update, UpdateOrReplace};
 
-const SERVER_4_4_0_WIRE_VERSION: i32 = 9;
 const SERVER_5_0_0_WIRE_VERSION: i32 = 13;
 const SERVER_8_0_0_WIRE_VERSION: i32 = 25;
 // The maximum number of bytes that may be included in a write payload when auto-encryption is
@@ -85,8 +75,8 @@ const MAX_ENCRYPTED_WRITE_SIZE: usize = 2_097_152;
 // building a multi-write operation using document sequences.
 const OP_MSG_OVERHEAD_BYTES: usize = 1_000;
 
-/// Context about the execution of the operation.
-pub(crate) struct ExecutionContext<'a> {
+/// Context for handling the response to an operation.
+pub(crate) struct ResponseContext<'a> {
     pub(crate) connection: &'a mut PooledConnection,
     pub(crate) session: Option<&'a mut ClientSession>,
     pub(crate) effective_criteria: SelectionCriteria,
@@ -100,12 +90,19 @@ pub(crate) enum Retryability {
 }
 
 impl Retryability {
-    /// Returns this level of retryability in tandem with the client options.
-    pub(crate) fn with_options(&self, options: &ClientOptions) -> Self {
-        match self {
-            Self::Write if options.retry_writes != Some(false) => Self::Write,
-            Self::Read if options.retry_reads != Some(false) => Self::Read,
-            _ => Self::None,
+    pub(crate) fn write(options: &ClientOptions) -> Self {
+        if options.retry_writes != Some(false) {
+            Self::Write
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn read(options: &ClientOptions) -> Self {
+        if options.retry_reads != Some(false) {
+            Self::Read
+        } else {
+            Self::None
         }
     }
 
@@ -119,10 +116,8 @@ impl Retryability {
     }
 }
 
-/// A trait modeling the behavior of a server side operation.
-///
-/// No methods in this trait should have default behaviors to ensure that wrapper operations
-/// replicate all behavior.  Default behavior is provided by the `OperationDefault` trait.
+/// A trait modeling the behavior of a server side operation.  This should not be implemented
+/// directly; use either the `BaseOperation` or `WrappedOperation` traits.
 pub(crate) trait Operation {
     /// The output type of this operation.
     type O;
@@ -146,7 +141,7 @@ pub(crate) trait Operation {
     fn handle_response<'a>(
         &'a self,
         response: Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
+        context: ResponseContext<'a>,
     ) -> BoxFuture<'a, Result<Self::O>>;
 
     /// Interpret an error encountered while sending the built command to the server, potentially
@@ -159,18 +154,19 @@ pub(crate) trait Operation {
     /// The read concern to use for this operation, if any.
     fn read_concern(&self) -> Feature<&ReadConcern>;
 
-    /// The write concern to use for this operation, if any.  If this is implemented,
-    /// `set_write_concern` MUST also be.
+    /// The write concern to use for this operation, if any.
     fn write_concern(&self) -> Feature<&WriteConcern>;
 
     /// Whether this operation supports sessions or not.
     fn supports_sessions(&self) -> bool;
 
     /// The level of retryability the operation supports.
-    fn retryability(&self) -> Retryability;
+    fn retryability(&self, options: &ClientOptions) -> Retryability;
+
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool;
 
     /// Updates this operation as needed for a retry.
-    fn update_for_retry(&mut self);
+    fn update_for_retry(&mut self, retry: Option<&Retry>);
 
     /// Returns a function handle to potentially override selection criteria based on server
     /// topology.
@@ -183,6 +179,9 @@ pub(crate) trait Operation {
 
     /// The noun to this operation's verb.
     fn target(&self) -> OperationTarget;
+
+    /// Whether this is a write operation that needs `afterClusterTime` set.
+    fn is_after_cluster_time_write(&self) -> bool;
 
     #[cfg(feature = "opentelemetry")]
     type Otel: crate::otel::OtelWitness<Op = Self>;
@@ -282,9 +281,9 @@ impl<T: Send + Sync> From<&Collection<T>> for OperationTarget {
     }
 }
 
-// A mirror of the `Operation` trait, with default behavior where appropriate.  Should only be
+// A mirror of the `Operation` trait, with default behavior where appropriate.  Should be
 // implemented by operation types that do not delegate to other operations.
-pub(crate) trait OperationWithDefaults: Send + Sync {
+pub(crate) trait BaseOperation: Send + Sync {
     /// The output type of this operation.
     type O;
 
@@ -309,7 +308,7 @@ pub(crate) trait OperationWithDefaults: Send + Sync {
     fn handle_response<'a>(
         &'a self,
         _response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         Err(ErrorKind::Internal {
             message: format!("response handling not implemented for {}", Self::NAME),
@@ -324,7 +323,7 @@ pub(crate) trait OperationWithDefaults: Send + Sync {
     fn handle_response_cow<'a>(
         &'a self,
         response: Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
+        context: ResponseContext<'a>,
     ) -> Result<Self::O> {
         self.handle_response(&response, context)
     }
@@ -334,7 +333,7 @@ pub(crate) trait OperationWithDefaults: Send + Sync {
     fn handle_response_async<'a>(
         &'a self,
         response: Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
+        context: ResponseContext<'a>,
     ) -> BoxFuture<'a, Result<Self::O>> {
         async move { self.handle_response_cow(response, context) }.boxed()
     }
@@ -366,12 +365,20 @@ pub(crate) trait OperationWithDefaults: Send + Sync {
     }
 
     /// The level of retryability the operation supports.
-    fn retryability(&self) -> Retryability {
+    fn retryability(&self, _options: &ClientOptions) -> Retryability {
         Retryability::None
     }
 
+    /// Whether this operation is retryable when retrying system overloaded errors. For read/write
+    /// operations, the operation is retryable if retryReads/retryWrites was not set to false.
+    /// Operations with special behavior defined in the backpressure specification should
+    /// override this method.
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+        self.retryability(options) != Retryability::None
+    }
+
     /// Updates this operation as needed for a retry.
-    fn update_for_retry(&mut self) {}
+    fn update_for_retry(&mut self, _retry: Option<&Retry>) {}
 
     /// Returns a function handle to potentially override selection criteria based on server
     /// topology.
@@ -390,66 +397,207 @@ pub(crate) trait OperationWithDefaults: Send + Sync {
 
     fn target(&self) -> OperationTarget;
 
+    fn is_after_cluster_time_write(&self) -> bool {
+        self.write_concern().supported()
+    }
+
     #[cfg(feature = "opentelemetry")]
     type Otel: crate::otel::OtelWitness<Op = Self>;
 }
 
-impl<T: OperationWithDefaults> Operation for T
-where
-    T: Send + Sync,
-{
-    type O = T::O;
-    const NAME: &'static CStr = T::NAME;
-    const ZERO_COPY: bool = T::ZERO_COPY;
-    fn build(&mut self, description: &StreamDescription) -> Result<Command> {
-        self.build(description)
-    }
-    fn extract_at_cluster_time(&self, response: &RawDocument) -> Result<Option<Timestamp>> {
-        self.extract_at_cluster_time(response)
-    }
+/// We'd like both `BaseOperation` and `WrappedOperation` to automatically implement `Operation`.
+/// However, Rust only allows one blanket impl per trait, so we can't do both
+/// `impl<T: BaseOperation> Operation for T` and `impl<T: WrappedOperation> Operation for T`.
+///
+/// To work around this, `OperationDispatch` provides an indirection: the one blanket impl for
+/// `Operation` is a generic `OperationDispatch<K>`, and each specialized version of the trait
+/// has a blanket impl for `OperationDispatch` with a specific type parameter.
+///
+/// `OperationImpl` is a helper trait for this setup that binds specific impls to the appropriate
+/// dispatch type.
+pub(crate) trait OperationDispatch<Kind> {
+    type O;
+    const NAME: &'static CStr;
+    const ZERO_COPY: bool;
+    fn build(&mut self, description: &StreamDescription) -> Result<Command>;
+    fn extract_at_cluster_time(&self, response: &RawDocument) -> Result<Option<Timestamp>>;
     fn handle_response<'a>(
         &'a self,
         response: Cow<'a, RawCommandResponse>,
-        context: ExecutionContext<'a>,
-    ) -> BoxFuture<'a, Result<Self::O>> {
-        self.handle_response_async(response, context)
+        context: ResponseContext<'a>,
+    ) -> BoxFuture<'a, Result<Self::O>>;
+    fn handle_error(&self, error: Error) -> Result<Self::O>;
+    fn selection_criteria(&self) -> Feature<&SelectionCriteria>;
+    fn read_concern(&self) -> Feature<&ReadConcern>;
+    fn write_concern(&self) -> Feature<&WriteConcern>;
+    fn supports_sessions(&self) -> bool;
+    fn retryability(&self, options: &ClientOptions) -> Retryability;
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool;
+    fn update_for_retry(&mut self, retry: Option<&Retry>);
+    fn override_criteria(&self) -> OverrideCriteriaFn;
+    fn pinned_connection(&self) -> Option<&PinnedConnectionHandle>;
+    fn name(&self) -> &CStr;
+    fn target(&self) -> OperationTarget;
+    fn is_after_cluster_time_write(&self) -> bool;
+    #[cfg(feature = "opentelemetry")]
+    type Otel: crate::otel::OtelWitness<Op = Self>;
+}
+
+macro_rules! operation_dispatch {
+    ($trait:path, $tag:ty, $handle_response:ident) => {
+        impl<T: $trait> OperationDispatch<$tag> for T {
+            operation_dispatch_body! { $trait, $handle_response }
+        }
+    };
+}
+
+macro_rules! operation_dispatch_body {
+    ($trait:path, $handle_response:ident) => {
+        type O = <T as $trait>::O;
+        const NAME: &'static CStr = <T as $trait>::NAME;
+        const ZERO_COPY: bool = <T as $trait>::ZERO_COPY;
+        fn build(&mut self, description: &StreamDescription) -> Result<Command> {
+            <T as $trait>::build(self, description)
+        }
+        fn extract_at_cluster_time(&self, response: &RawDocument) -> Result<Option<Timestamp>> {
+            <T as $trait>::extract_at_cluster_time(self, response)
+        }
+        fn handle_response<'a>(
+            &'a self,
+            response: Cow<'a, RawCommandResponse>,
+            context: ResponseContext<'a>,
+        ) -> BoxFuture<'a, Result<Self::O>> {
+            <T as $trait>::$handle_response(self, response, context)
+        }
+        fn handle_error(&self, error: Error) -> Result<Self::O> {
+            <T as $trait>::handle_error(self, error)
+        }
+        fn selection_criteria(&self) -> Feature<&SelectionCriteria> {
+            <T as $trait>::selection_criteria(self)
+        }
+        fn read_concern(&self) -> Feature<&ReadConcern> {
+            <T as $trait>::read_concern(self)
+        }
+        fn write_concern(&self) -> Feature<&WriteConcern> {
+            <T as $trait>::write_concern(self)
+        }
+        fn supports_sessions(&self) -> bool {
+            <T as $trait>::supports_sessions(self)
+        }
+        fn retryability(&self, options: &ClientOptions) -> Retryability {
+            <T as $trait>::retryability(self, options)
+        }
+        fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+            <T as $trait>::is_backpressure_retryable(self, options)
+        }
+        fn update_for_retry(&mut self, retry: Option<&Retry>) {
+            <T as $trait>::update_for_retry(self, retry)
+        }
+        fn override_criteria(&self) -> OverrideCriteriaFn {
+            <T as $trait>::override_criteria(self)
+        }
+        fn pinned_connection(&self) -> Option<&PinnedConnectionHandle> {
+            <T as $trait>::pinned_connection(self)
+        }
+        fn name(&self) -> &CStr {
+            <T as $trait>::name(self)
+        }
+        fn target(&self) -> OperationTarget {
+            <T as $trait>::target(self)
+        }
+        fn is_after_cluster_time_write(&self) -> bool {
+            <T as $trait>::is_after_cluster_time_write(self)
+        }
+        #[cfg(feature = "opentelemetry")]
+        type Otel = <T as $trait>::Otel;
+    };
+}
+
+pub(crate) trait OperationImpl {
+    type Kind;
+}
+
+impl<K, T> Operation for T
+where
+    T: OperationImpl<Kind = K> + OperationDispatch<K> + Send + Sync,
+{
+    operation_dispatch_body! { OperationDispatch<K>, handle_response }
+}
+
+pub(crate) struct Base;
+
+operation_dispatch! { BaseOperation, Base, handle_response_async }
+
+/// A trait for operations that delegate most behavior to another wrapped operation.
+pub(crate) trait WrappedOperation {
+    // Required
+    type Wrapped: Operation;
+    type O;
+    #[cfg(feature = "opentelemetry")]
+    type Otel: crate::otel::OtelWitness<Op = Self>;
+
+    fn wrapped(&self) -> &Self::Wrapped;
+    fn wrapped_mut(&mut self) -> &mut Self::Wrapped;
+
+    fn handle_response<'a>(
+        &'a self,
+        response: Cow<'a, RawCommandResponse>,
+        context: ResponseContext<'a>,
+    ) -> BoxFuture<'a, Result<Self::O>>;
+
+    // Delegated to wrapped
+    const NAME: &'static CStr = Self::Wrapped::NAME;
+    const ZERO_COPY: bool = Self::Wrapped::ZERO_COPY;
+    fn build(&mut self, description: &StreamDescription) -> Result<Command> {
+        self.wrapped_mut().build(description)
     }
     fn handle_error(&self, error: Error) -> Result<Self::O> {
-        self.handle_error(error)
+        Err(error)
+    }
+    fn extract_at_cluster_time(&self, response: &RawDocument) -> Result<Option<Timestamp>> {
+        self.wrapped().extract_at_cluster_time(response)
     }
     fn selection_criteria(&self) -> Feature<&SelectionCriteria> {
-        self.selection_criteria()
+        self.wrapped().selection_criteria()
     }
     fn read_concern(&self) -> Feature<&ReadConcern> {
-        self.read_concern()
+        self.wrapped().read_concern()
     }
     fn write_concern(&self) -> Feature<&WriteConcern> {
-        self.write_concern()
+        self.wrapped().write_concern()
     }
     fn supports_sessions(&self) -> bool {
-        self.supports_sessions()
+        self.wrapped().supports_sessions()
     }
-    fn retryability(&self) -> Retryability {
-        self.retryability()
+    fn retryability(&self, options: &ClientOptions) -> Retryability {
+        self.wrapped().retryability(options)
     }
-    fn update_for_retry(&mut self) {
-        self.update_for_retry()
+    fn is_backpressure_retryable(&self, options: &ClientOptions) -> bool {
+        self.wrapped().is_backpressure_retryable(options)
+    }
+    fn update_for_retry(&mut self, retry: Option<&Retry>) {
+        self.wrapped_mut().update_for_retry(retry);
     }
     fn override_criteria(&self) -> OverrideCriteriaFn {
-        self.override_criteria()
+        self.wrapped().override_criteria()
     }
     fn pinned_connection(&self) -> Option<&PinnedConnectionHandle> {
-        self.pinned_connection()
+        self.wrapped().pinned_connection()
     }
     fn name(&self) -> &CStr {
-        self.name()
+        self.wrapped().name()
     }
     fn target(&self) -> OperationTarget {
-        self.target()
+        self.wrapped().target()
     }
-    #[cfg(feature = "opentelemetry")]
-    type Otel = <Self as OperationWithDefaults>::Otel;
+    fn is_after_cluster_time_write(&self) -> bool {
+        self.wrapped().is_after_cluster_time_write()
+    }
 }
+
+pub(crate) struct Wrapped;
+
+operation_dispatch! { WrappedOperation, Wrapped, handle_response }
 
 fn should_redact_body(body: &RawDocumentBuf) -> bool {
     if let Some(Ok((command_name, _))) = body.into_iter().next() {
@@ -544,95 +692,6 @@ pub(crate) fn append_options_to_raw_document<T: Serialize>(
     Ok(())
 }
 
-#[derive(Deserialize, Debug)]
-pub(crate) struct SingleWriteBody {
-    n: u64,
-}
-
-/// Body of a write response that could possibly have a write concern error but not write errors.
-#[derive(Debug, Deserialize, Default, Clone)]
-pub(crate) struct WriteConcernOnlyBody {
-    #[serde(rename = "writeConcernError")]
-    write_concern_error: Option<WriteConcernError>,
-
-    #[serde(rename = "errorLabels")]
-    labels: Option<Vec<String>>,
-}
-
-impl WriteConcernOnlyBody {
-    fn validate(&self) -> Result<()> {
-        match self.write_concern_error {
-            Some(ref wc_error) => Err(Error::new(
-                ErrorKind::Write(WriteFailure::WriteConcernError(wc_error.clone())),
-                self.labels.clone(),
-            )),
-            None => Ok(()),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct WriteResponseBody<T = SingleWriteBody> {
-    body: T,
-    write_errors: Option<Vec<IndexedWriteError>>,
-    write_concern_error: Option<WriteConcernError>,
-    labels: Option<Vec<String>>,
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for WriteResponseBody<T> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use crate::bson_compat::Utf8Lossy;
-        #[derive(Deserialize)]
-        struct Helper<T> {
-            #[serde(flatten)]
-            body: T,
-            #[serde(rename = "writeErrors")]
-            write_errors: Option<Utf8Lossy<Vec<IndexedWriteError>>>,
-            #[serde(rename = "writeConcernError")]
-            write_concern_error: Option<Utf8Lossy<WriteConcernError>>,
-            #[serde(rename = "errorLabels")]
-            labels: Option<Vec<String>>,
-        }
-        let helper = Helper::deserialize(deserializer)?;
-        Ok(Self {
-            body: helper.body,
-            write_errors: helper.write_errors.map(|l| l.0),
-            write_concern_error: helper.write_concern_error.map(|l| l.0),
-            labels: helper.labels,
-        })
-    }
-}
-
-impl<T> WriteResponseBody<T> {
-    fn validate(&self) -> Result<()> {
-        if self.write_errors.is_none() && self.write_concern_error.is_none() {
-            return Ok(());
-        };
-
-        let failure = InsertManyError {
-            write_errors: self.write_errors.clone(),
-            write_concern_error: self.write_concern_error.clone(),
-            inserted_ids: Default::default(),
-        };
-
-        Err(Error::new(
-            ErrorKind::InsertMany(failure),
-            self.labels.clone(),
-        ))
-    }
-}
-
-impl<T> Deref for WriteResponseBody<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.body
-    }
-}
-
 fn cursor_get_at_cluster_time(response: &RawDocument) -> Result<Option<Timestamp>> {
     Ok(response
         .get("cursor")?
@@ -669,4 +728,9 @@ where
         let mut full_body = FullCursorBody::deserialize(deserializer)?;
         Ok(SingleCursorResult(full_body.cursor.first_batch.pop()))
     }
+}
+
+pub(crate) fn is_commit_or_abort<T: Operation>(op: &T) -> bool {
+    op.name() == <CommitTransaction as Operation>::NAME
+        || op.name() == <AbortTransaction as Operation>::NAME
 }

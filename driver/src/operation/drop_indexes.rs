@@ -5,11 +5,11 @@ use crate::{
     bson_compat::{cstr, CStr},
     cmap::{Command, RawCommandResponse, StreamDescription},
     error::Result,
-    operation::{append_options_to_raw_document, OperationWithDefaults},
+    operation::{append_options_to_raw_document, Base, BaseOperation, OperationImpl},
     options::{DropIndexOptions, WriteConcern},
 };
 
-use super::ExecutionContext;
+use super::ResponseContext;
 
 pub(crate) struct DropIndexes {
     target: Collection<Document>,
@@ -31,7 +31,7 @@ impl DropIndexes {
     }
 }
 
-impl OperationWithDefaults for DropIndexes {
+impl BaseOperation for DropIndexes {
     type O = ();
     const NAME: &'static CStr = cstr!("dropIndexes");
 
@@ -48,10 +48,14 @@ impl OperationWithDefaults for DropIndexes {
 
     fn handle_response<'a>(
         &'a self,
-        _response: &'a RawCommandResponse,
-        _context: ExecutionContext<'a>,
+        response: &'a RawCommandResponse,
+        _context: ResponseContext<'a>,
     ) -> Result<Self::O> {
-        Ok(())
+        response.validate_single_write()
+    }
+
+    fn is_backpressure_retryable(&self, options: &crate::options::ClientOptions) -> bool {
+        options.retry_writes != Some(false)
     }
 
     fn write_concern(&self) -> super::Feature<&WriteConcern> {
@@ -67,6 +71,10 @@ impl OperationWithDefaults for DropIndexes {
 
     #[cfg(feature = "opentelemetry")]
     type Otel = crate::otel::Witness<Self>;
+}
+
+impl OperationImpl for DropIndexes {
+    type Kind = Base;
 }
 
 #[cfg(feature = "opentelemetry")]

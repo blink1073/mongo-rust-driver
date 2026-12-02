@@ -15,7 +15,6 @@ use crate::{
     test::{
         get_client_options,
         log_uncaptured,
-        server_version_lte,
         spec::unified_runner::{
             matcher::events_match,
             test_file::{ExpectedEventType, TestFile},
@@ -23,6 +22,7 @@ use crate::{
         topology_is_sharded,
         update_options_for_testing,
         util::fail_point::FailPointGuard,
+        Event,
         TestClient,
         DEFAULT_URI,
         LOAD_BALANCED_MULTIPLE_URI,
@@ -52,7 +52,7 @@ use super::{
 #[cfg(feature = "tracing-unstable")]
 use crate::test::{
     spec::unified_runner::matcher::tracing_events_match,
-    util::max_verbosity_levels_for_test_case,
+    util::{max_verbosity_levels_for_test_case, TracingEvent},
     DEFAULT_GLOBAL_TRACING_HANDLER,
 };
 
@@ -68,7 +68,7 @@ const SKIPPED_OPERATIONS: &[&str] = &[
 ];
 
 static MIN_SPEC_VERSION: Version = Version::new(1, 0, 0);
-static MAX_SPEC_VERSION: Version = Version::new(1, 27, 0);
+static MAX_SPEC_VERSION: Version = Version::new(1, 30, 0);
 
 pub(crate) type EntityMap = HashMap<String, Entity>;
 
@@ -103,7 +103,7 @@ impl TestRunner {
         );
 
         let test_description = match path.into() {
-            Some(path) => format!("{} ({:?})", &test_file.description, path),
+            Some(path) => format!("{} ({:?})", test_file.description, path),
             None => test_file.description.clone(),
         };
 
@@ -129,31 +129,28 @@ impl TestRunner {
         file_level_log(format!("Running tests from {test_description}"));
 
         for test_case in &test_file.tests {
-            if let Ok(description) = std::env::var("TEST_DESCRIPTION") {
-                if !test_case
-                    .description
+            let description = &test_case.description;
+
+            if let Ok(var_description) = std::env::var("TEST_DESCRIPTION") {
+                if !description
                     .to_lowercase()
-                    .contains(&description.to_lowercase())
+                    .contains(&var_description.to_lowercase())
                 {
                     continue;
                 }
             }
 
             if let Some(skipped_tests) = skipped_tests {
-                if skipped_tests.contains(&test_case.description.as_str()) {
+                if skipped_tests.contains(&description.as_str()) {
                     log_uncaptured(format!(
-                        "Skipping test case {}: test skipped manually",
-                        &test_case.description
+                        "Skipping test case {description}: test skipped manually",
                     ));
                     continue;
                 }
             }
 
             if let Some(skip_reason) = &test_case.skip_reason {
-                log_uncaptured(format!(
-                    "Skipping test case {:?}: {}",
-                    &test_case.description, skip_reason
-                ));
+                log_uncaptured(format!("Skipping test case {description}: {skip_reason}",));
                 continue;
             }
 
@@ -164,8 +161,7 @@ impl TestRunner {
                 .map(|op| op.name.as_str())
             {
                 log_uncaptured(format!(
-                    "Skipping test case {:?}: unsupported operation {}",
-                    &test_case.description, op
+                    "Skipping test case {description}: unsupported operation {op}"
                 ));
                 continue;
             }
@@ -180,16 +176,16 @@ impl TestRunner {
                     }
                 }
                 if !can_run_on {
+                    let errors = run_on_errors.join(",");
                     log_uncaptured(format!(
-                        "Skipping test case {:?}: client topology not compatible with test ({})",
-                        &test_case.description,
-                        run_on_errors.join(","),
+                        "Skipping test case {description}: client topology not compatible with \
+                         test ({errors})",
                     ));
                     continue;
                 }
             }
 
-            log_uncaptured(format!("Executing {:?}", &test_case.description));
+            log_uncaptured(format!("Executing {description}"));
 
             if let Some(ref initial_data) = test_file.initial_data {
                 // If a test:
@@ -212,37 +208,7 @@ impl TestRunner {
 
             self.entities.write().await.clear();
             if let Some(ref create_entities) = test_file.create_entities {
-                self.populate_entity_map(create_entities, &test_case.description)
-                    .await;
-            }
-
-            // Workaround for SERVER-39704:
-            // test runners MUST execute a non-transactional distinct command on
-            // each mongos server before running any test that might execute distinct within a
-            // transaction.
-            if topology_is_sharded().await
-                && server_version_lte(4, 2).await
-                && test_case.operations.iter().any(|op| op.name == "distinct")
-            {
-                self.internal_client.disable_command_events(true);
-                for server_address in self.internal_client.options().hosts.clone() {
-                    for (_, entity) in self.entities.read().await.iter() {
-                        if let Entity::Collection(coll) = entity {
-                            let coll = self
-                                .internal_client
-                                .database(&coll.namespace().db)
-                                .collection::<Document>(&coll.namespace().coll);
-                            let server_address = server_address.clone();
-                            coll.distinct("_id", doc! {})
-                                .selection_criteria(SelectionCriteria::Predicate(Arc::new(
-                                    move |server_info| *server_info.address() == server_address,
-                                )))
-                                .await
-                                .unwrap();
-                        }
-                    }
-                }
-                self.internal_client.disable_command_events(false);
+                self.populate_entity_map(create_entities, description).await;
             }
 
             #[cfg(feature = "tracing-unstable")]
@@ -256,58 +222,84 @@ impl TestRunner {
 
             for operation in &test_case.operations {
                 self.sync_workers().await;
-                operation.execute(self, &test_case.description).await;
+                operation.execute(self, description).await;
                 // This test (in spec/sessions/server-support.json) runs two
                 // operations with implicit sessions in sequence and then checks to see if they
                 // used the same lsid. We delay for one second to ensure that the
                 // implicit session used in the first operation is returned to the pool before
                 // the second operation is executed.
-                if test_case.description == "Server supports implicit sessions" {
+                if description == "Server supports implicit sessions" {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
 
+            // Kill any sessions created for the test. This will release the write lock on the
+            // server for any collection used in a transaction that wasn't successfully
+            // committed/aborted.
+            let entities = self.entities.read().await;
+            let lsids = entities
+                .values()
+                .filter_map(|entity| match entity {
+                    Entity::Session(session) => Some(&session.lsid),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !lsids.is_empty() {
+                self.internal_client
+                    .database("admin")
+                    .run_command(doc! { "killSessions": lsids })
+                    .await
+                    .unwrap();
+            }
+
             if let Some(ref events) = test_case.expect_events {
-                // Hack: make sure in-flight events are recorded.
-                tokio::time::sleep(Duration::from_millis(500)).await;
                 for expected in events {
                     let entities = self.entities.read().await;
-                    let entity = entities.get(&expected.client).unwrap();
-                    let client = entity.as_client();
-                    client.sync_workers().await;
-                    let event_type = expected.event_type.unwrap_or(ExpectedEventType::Command);
+                    let client = entities.get(&expected.client).unwrap().as_client();
+                    let mut stream = client.events.stream_all();
 
-                    let actual_events: Vec<_> =
-                        client.get_filtered_events(event_type).into_iter().collect();
+                    let expected_type = expected.event_type.unwrap_or(ExpectedEventType::Command);
+                    let filter = |event: &Event| {
+                        if !expected_type.matches(event) {
+                            return false;
+                        }
+                        if let Event::Command(event) = event {
+                            if !client.allow_command_event(event) {
+                                return false;
+                            }
+                        }
+                        if let Some(observe_events) = client.observe_events.as_ref() {
+                            if !observe_events.iter().any(|observe| observe.matches(event)) {
+                                return false;
+                            }
+                        }
+                        true
+                    };
 
-                    let expected_events = &expected.events;
+                    for expected_event in &expected.events {
+                        let Some(actual_event) =
+                            stream.next_match(Duration::from_millis(500), filter).await
+                        else {
+                            panic!(
+                                "{description}: timed out waiting for event: {expected_event:?}"
+                            );
+                        };
 
-                    if expected.ignore_extra_events.unwrap_or(false) {
-                        assert!(
-                            actual_events.len() >= expected_events.len(),
-                            "[{}] actual:\n{:#?}\nexpected:\n{:#?}",
-                            test_case.description,
-                            actual_events,
-                            expected_events
-                        )
-                    } else {
-                        assert_eq!(
-                            actual_events.len(),
-                            expected_events.len(),
-                            "[{}] actual:\n{:#?}\nexpected:\n{:#?}",
-                            test_case.description,
-                            actual_events,
-                            expected_events
-                        )
+                        if let Err(error) =
+                            events_match(&actual_event, expected_event, Some(&entities))
+                        {
+                            panic!(
+                                "{description}: event mismatch: {error}\nactual: \
+                                 {actual_event:?}\nexpected: {expected_event:?}"
+                            );
+                        }
                     }
 
-                    for (actual, expected) in actual_events.iter().zip(expected_events) {
-                        if let Err(e) = events_match(actual, expected, Some(&entities)) {
-                            panic!(
-                                "event mismatch in {}: expected = {:#?}, actual = {:#?}\nmismatch \
-                                 detail: {}",
-                                test_case.description, expected, actual, e,
-                            );
+                    if expected.ignore_extra_events != Some(true) {
+                        if let Some(next) =
+                            stream.next_match(Duration::from_millis(100), filter).await
+                        {
+                            panic!("{description}: observed extra event: {next:?}");
                         }
                     }
                 }
@@ -315,48 +307,52 @@ impl TestRunner {
 
             #[cfg(feature = "tracing-unstable")]
             if let Some(ref expected_messages) = test_case.expect_log_messages {
-                self.sync_workers().await;
-
-                let all_tracing_events = tracing_stream
-                    .collect(Duration::from_millis(1000), |_| true)
-                    .await;
-
                 for expectation in expected_messages {
-                    let client_topology_id = self.get_client(&expectation.client).await.topology_id;
-
-                    let client_actual_events: Vec<_> = all_tracing_events
-                        .iter()
-                        .filter(|e| {
-                            if e.topology_id() != client_topology_id.to_hex() {
+                    let client_topology_id = self
+                        .get_client(&expectation.client)
+                        .await
+                        .topology_id
+                        .to_hex();
+                    let filter = |event: &TracingEvent| {
+                        if event.topology_id() != client_topology_id {
+                            return false;
+                        }
+                        if let Some(ref ignored_messages) = expectation.ignore_messages {
+                            if ignored_messages
+                                .iter()
+                                .any(|ignored| tracing_events_match(event, ignored).is_ok())
+                            {
                                 return false;
                             }
-                            if let Some(ref ignored_messages) = expectation.ignore_messages {
-                                for ignored_message in ignored_messages {
-                                    if tracing_events_match(e, ignored_message).is_ok() {
-                                        return false;
-                                    }
-                                }
-                            }
-                            true
-                        })
-                        .collect();
-                    let expected_events = &expectation.messages;
+                        }
+                        true
+                    };
 
-                    if expectation.ignore_extra_messages != Some(true) {
-                        assert_eq!(
-                            client_actual_events.len(),
-                            expected_events.len(),
-                            "Actual tracing event count should match expected. Expected events = \
-                             {expected_events:#?}, actual events = {client_actual_events:#?}",
-                        );
+                    for expected_message in &expectation.messages {
+                        let Some(actual_message) = tracing_stream
+                            .next_match(Duration::from_millis(500), filter)
+                            .await
+                        else {
+                            panic!(
+                                "{description}: timed out waiting for message: \
+                                 {expected_message:?}"
+                            );
+                        };
+                        if let Err(error) = tracing_events_match(&actual_message, expected_message)
+                        {
+                            panic!(
+                                "{description}: message mismatch: {error}\nactual: \
+                                 {actual_message:?}\nexpected: {expected_message:?}"
+                            );
+                        }
                     }
 
-                    for (actual, expected) in client_actual_events.iter().zip(expected_events) {
-                        if let Err(e) = tracing_events_match(actual, expected) {
-                            panic!(
-                                "tracing event mismatch: expected = {expected:#?}, actual = \
-                                 {actual:#?}\nmismatch detail: {e}",
-                            );
+                    if expectation.ignore_extra_messages != Some(true) {
+                        if let Some(next) = tracing_stream
+                            .next_match(Duration::from_millis(100), filter)
+                            .await
+                        {
+                            panic!("{description}: observed extra message: {next:?}");
                         }
                     }
                 }
@@ -366,7 +362,7 @@ impl TestRunner {
             if let Some(expected) = &test_case.expect_tracing_messages {
                 for exp in expected {
                     if let Err(e) = self.match_spans(exp).await {
-                        panic!("[{}] {}", test_case.description, e);
+                        panic!("[{description}] {e}");
                     }
                 }
             }
@@ -569,6 +565,8 @@ impl TestRunner {
                             bypass_query_analysis: opts.bypass_query_analysis,
                             disable_crypt_shared: None,
                             key_cache_expiration: opts.key_cache_expiration,
+                            kms_connect_callback: None,
+                            credential_providers: None,
                         };
                         entity
                             .client()

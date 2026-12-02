@@ -58,6 +58,8 @@ pub(crate) fn hello_command(
         (body, LEGACY_HELLO_COMMAND_NAME)
     };
 
+    body.append(cstr!("backpressure"), "2");
+
     if let Some(opts) = awaitable_options {
         body.append(cstr!("topologyVersion"), opts.topology_version);
         body.append(
@@ -202,7 +204,6 @@ pub(crate) struct HelloCommandResponse {
     pub max_message_size_bytes: i32,
 
     /// The server-generated ID for the connection the "hello" command was run on.
-    /// Present on server versions 4.2+.
     pub connection_id: Option<i64>,
 }
 

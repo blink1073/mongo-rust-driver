@@ -1,6 +1,5 @@
 use std::future::IntoFuture;
 
-use derive_more::From;
 use futures::{future::BoxFuture, FutureExt};
 use serde::Serialize;
 
@@ -19,7 +18,7 @@ use crate::{
 #[cfg(feature = "in-use-encryption")]
 use crate::event::command::CommandStartedEvent;
 
-#[derive(Clone, Debug, From, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
@@ -28,15 +27,25 @@ pub(crate) enum Event {
     Sdam(SdamEvent),
 }
 
-impl Event {
-    pub(crate) fn unwrap_sdam_event(self) -> SdamEvent {
-        if let Event::Sdam(e) = self {
-            e
-        } else {
-            panic!("expected SDAM event, instead got {self:#?}")
-        }
+impl From<CmapEvent> for Event {
+    fn from(event: CmapEvent) -> Self {
+        Self::Cmap(event)
     }
+}
 
+impl From<CommandEvent> for Event {
+    fn from(event: CommandEvent) -> Self {
+        Self::Command(event)
+    }
+}
+
+impl From<SdamEvent> for Event {
+    fn from(event: SdamEvent) -> Self {
+        Self::Sdam(event)
+    }
+}
+
+impl Event {
     pub(crate) fn as_command_event(&self) -> Option<&CommandEvent> {
         if let Event::Command(e) = self {
             Some(e)

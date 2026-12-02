@@ -1,16 +1,12 @@
 mod auth;
+mod causal_consistency;
 mod change_streams;
 mod collection_management;
 mod command_monitoring;
 mod connection_stepdown;
+mod credential_disclosure;
 mod crud;
-mod faas;
 mod gridfs;
-#[cfg(not(any(
-    feature = "zstd-compression",
-    feature = "zlib-compression",
-    feature = "snappy-compression"
-)))]
 mod handshake;
 #[cfg(feature = "dns-resolver")]
 mod initial_dns_seedlist_discovery;
@@ -48,7 +44,7 @@ pub(crate) use self::{
 };
 use crate::bson::Bson;
 
-use super::log_uncaptured;
+use super::{log_uncaptured, DSC};
 
 pub(crate) fn deserialize_spec_tests_from_exact_path<T: DeserializeOwned>(
     path: &[&str],
@@ -74,7 +70,7 @@ fn deserialize_spec_tests_common<T: DeserializeOwned>(
 ) -> Vec<(T, PathBuf)> {
     let mut tests = vec![];
     for entry in
-        read_dir(&path).unwrap_or_else(|e| panic!("Failed to read directory at {:?}: {}", &path, e))
+        read_dir(&path).unwrap_or_else(|e| panic!("Failed to read directory at {path:?}: {e}"))
     {
         let path = entry.unwrap().path();
         let Some(filename) = path
@@ -93,30 +89,25 @@ fn deserialize_spec_tests_common<T: DeserializeOwned>(
 
         if let Some(skipped_files) = skipped_files {
             if skipped_files.contains(&filename) {
-                log_uncaptured(format!("Skipping deserializing {:?}", &path));
+                log_uncaptured(format!("Skipping deserializing {path:?}"));
                 continue;
             }
         }
 
-        let file = File::open(&path)
-            .unwrap_or_else(|e| panic!("Failed to open file at {:?}: {}", &path, e));
+        let file =
+            File::open(&path).unwrap_or_else(|e| panic!("Failed to open file at {path:?}: {e}"));
 
         // Use BSON as an intermediary to deserialize extended JSON properly.
         let deserializer = &mut serde_json::Deserializer::from_reader(file);
         let test_bson: Bson = serde_path_to_error::deserialize(deserializer).unwrap_or_else(|e| {
-            panic!(
-                "Failed to deserialize test JSON to BSON in {:?}: {}",
-                &path, e
-            )
+            panic!("Failed to deserialize test JSON to BSON in {path:?}: {e}",)
         });
 
         let deserializer = crate::bson::Deserializer::new(test_bson);
         let test: T = serde_path_to_error::deserialize(deserializer).unwrap_or_else(|e| {
             panic!(
-                "Failed to deserialize test BSON to {} in {:?}: {}",
+                "Failed to deserialize test BSON to {} in {path:?}: {e}",
                 type_name::<T>(),
-                &path,
-                e
             )
         });
 
@@ -148,5 +139,23 @@ pub(crate) enum Serverless {
 impl Serverless {
     pub(crate) fn can_run(&self) -> bool {
         *self != Self::Require
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Dsc {
+    Require,
+    Forbid,
+    Allow,
+}
+
+impl Dsc {
+    pub(crate) fn can_run(&self) -> bool {
+        match self {
+            Self::Require => *DSC,
+            Self::Forbid => !*DSC,
+            Self::Allow => true,
+        }
     }
 }

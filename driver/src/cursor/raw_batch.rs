@@ -40,35 +40,32 @@
 //! ```
 
 use std::{
+    fmt::Debug,
     pin::Pin,
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
 };
 
-use crate::{
-    bson::{RawArray, RawBsonRef, RawDocument},
-    cursor::CursorSpecification,
-    operation::GetMore,
-};
 use futures_core::{future::BoxFuture, Future, Stream};
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 use crate::{
-    bson::RawDocumentBuf,
+    bson::{RawArray, RawDocument, RawDocumentBuf},
     change_stream::event::ResumeToken,
-    client::{options::ServerAddress, AsyncDropToken},
+    client::{executor::ExecutionContext, options::ServerAddress, AsyncDropToken},
     cmap::conn::PinnedConnectionHandle,
-    cursor::common::{
-        kill_cursor,
-        ClientSessionHandle,
-        ExplicitClientSessionHandle,
-        ImplicitClientSessionHandle,
-        PinnedConnection,
-    },
+    cursor::common::{kill_cursor, CursorSpecification, PinnedConnection},
     error::{Error, ErrorKind, Result},
+    operation::GetMore,
     Client,
     ClientSession,
 };
 
 use super::common::CursorInformation;
+
+const CURSOR: &str = "cursor";
+const FIRST_BATCH: &str = "firstBatch";
+const NEXT_BATCH: &str = "nextBatch";
 
 /// A raw batch response returned by the server for a cursor getMore/find.
 ///
@@ -91,17 +88,18 @@ impl RawBatch {
     pub fn doc_slices(&self) -> Result<&RawArray> {
         let root = self.reply.as_ref();
         let cursor = root
-            .get("cursor")?
-            .and_then(RawBsonRef::as_document)
-            .ok_or_else(|| Error::invalid_response("missing cursor subdocument"))?;
+            .get_document(CURSOR)
+            .map_err(|_| Error::invalid_response("missing cursor subdocument"))?;
 
         let docs = cursor
-            .get("firstBatch")?
-            .or_else(|| cursor.get("nextBatch").ok().flatten())
-            .ok_or_else(|| Error::invalid_response("missing firstBatch/nextBatch"))?;
+            .get(FIRST_BATCH)?
+            .or_else(|| cursor.get(NEXT_BATCH).ok().flatten())
+            .ok_or_else(|| {
+                Error::invalid_response(format!("missing {FIRST_BATCH}/{NEXT_BATCH}"))
+            })?;
 
         docs.as_array()
-            .ok_or_else(|| Error::invalid_response("invalid firstBatch/nextBatch"))
+            .ok_or_else(|| Error::invalid_response(format!("invalid {FIRST_BATCH}/{NEXT_BATCH}")))
     }
 
     /// Returns a reference to the full server response document.
@@ -117,17 +115,153 @@ impl RawBatch {
 pub struct RawBatchCursor {
     client: Client,
     drop_token: AsyncDropToken,
-    info: CursorInformation,
-    state: RawBatchCursorState,
+    state: CursorState,
+    provider: GetMoreRawProvider<'static, ImplicitClientSessionHandle>,
     drop_address: Option<ServerAddress>,
+    #[cfg(feature = "opentelemetry")]
+    disable_drop_op_span: bool,
+    #[cfg(test)]
+    kill_watcher: Option<oneshot::Sender<()>>,
 }
 
-struct RawBatchCursorState {
+impl Debug for RawBatchCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawBatchCursor").finish()
+    }
+}
+
+#[allow(dead_code, unreachable_code, clippy::diverging_sub_expression)]
+const _: fn() = || {
+    fn assert_unpin<T: Unpin>(_t: T) {}
+
+    let _rb: RawBatchCursor = todo!();
+    assert_unpin(_rb);
+};
+
+/// The state of a server-side cursor, shared by [`RawBatchCursor`] and [`SessionRawBatchCursor`].
+#[derive(Debug)]
+struct CursorState {
+    info: CursorInformation,
     exhausted: bool,
     pinned_connection: PinnedConnection,
     post_batch_resume_token: Option<ResumeToken>,
-    provider: GetMoreRawProvider<'static, ImplicitClientSessionHandle>,
-    initial_reply: Option<RawDocumentBuf>,
+    buffered_reply: Option<BufferedReply>,
+    #[cfg(feature = "opentelemetry")]
+    span: Option<crate::otel::OpSpan>,
+}
+
+impl CursorState {
+    fn new(spec: CursorSpecification, pin: Option<PinnedConnectionHandle>) -> Self {
+        Self {
+            exhausted: spec.info.id == 0,
+            info: spec.info,
+            pinned_connection: PinnedConnection::new(pin),
+            post_batch_resume_token: spec.post_batch_resume_token,
+            buffered_reply: Some(BufferedReply::new(spec.initial_reply)),
+            #[cfg(feature = "opentelemetry")]
+            span: None,
+        }
+    }
+
+    fn mark_exhausted(&mut self) {
+        self.exhausted = true;
+        self.pinned_connection = PinnedConnection::Unpinned;
+    }
+
+    fn has_next(&self) -> bool {
+        !self.exhausted
+            || self
+                .buffered_reply
+                .as_ref()
+                .is_some_and(|buffered| buffered.has_docs)
+    }
+
+    fn poll_next_batch<'s, S: ClientSessionHandle<'s>>(
+        &mut self,
+        provider: &mut GetMoreRawProvider<'s, S>,
+        client: &Client,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RawBatch>>> {
+        loop {
+            // If a getMore is in flight, poll it and update state.
+            if let Some(future) = provider.executing_future() {
+                let get_more_out = ready!(Pin::new(future).poll(cx));
+                let error = match get_more_out.result {
+                    Ok(out) => {
+                        self.buffered_reply = Some(BufferedReply::new(out.raw_reply));
+                        self.post_batch_resume_token = out.post_batch_resume_token;
+                        if out.exhausted {
+                            self.mark_exhausted();
+                        }
+                        if out.id != 0 {
+                            self.info.id = out.id;
+                        }
+                        self.info.ns = out.ns;
+                        None
+                    }
+                    Err(e) => {
+                        if matches!(*e.kind, ErrorKind::Command(ref ce) if ce.code == 43 || ce.code == 237)
+                        {
+                            self.mark_exhausted();
+                        }
+                        if e.is_network_error() {
+                            // Flag the connection as invalid, preventing a killCursors
+                            // command, but leave the connection pinned.
+                            self.pinned_connection.invalidate();
+                        }
+                        Some(e)
+                    }
+                };
+                provider.clear_execution(get_more_out.session, self.exhausted);
+                if let Some(e) = error {
+                    return Poll::Ready(Some(Err(e)));
+                }
+            }
+
+            // Yield any buffered reply.
+            if let Some(buffered) = self.buffered_reply.take() {
+                return Poll::Ready(Some(Ok(RawBatch::new(buffered.reply))));
+            }
+
+            // If not exhausted and the connection is valid, start a getMore and iterate.
+            if !self.exhausted && !self.pinned_connection.is_invalid() {
+                provider.start_execution(
+                    self.info.clone(),
+                    client.clone(),
+                    self.pinned_connection.handle(),
+                    #[cfg(feature = "opentelemetry")]
+                    self.span.clone(),
+                );
+                continue;
+            }
+
+            // Otherwise, we're done.
+            return Poll::Ready(None);
+        }
+    }
+}
+
+/// A server reply along with cached "has documents" status.
+#[derive(Debug)]
+struct BufferedReply {
+    reply: RawDocumentBuf,
+    has_docs: bool,
+}
+
+impl BufferedReply {
+    fn new(reply: RawDocumentBuf) -> Self {
+        let has_docs = reply
+            .get_document(CURSOR)
+            .ok()
+            .and_then(|cursor| {
+                cursor
+                    .get_array(FIRST_BATCH)
+                    .or_else(|_| cursor.get_array(NEXT_BATCH))
+                    .ok()
+            })
+            .is_some_and(|batch| !batch.is_empty());
+        Self { reply, has_docs }
+    }
 }
 
 impl crate::cursor::NewCursor for RawBatchCursor {
@@ -152,18 +286,16 @@ impl RawBatchCursor {
         Self {
             client: client.clone(),
             drop_token: client.register_async_drop(),
-            info: spec.info,
             drop_address: None,
-            state: RawBatchCursorState {
-                exhausted,
-                pinned_connection: PinnedConnection::new(pin),
-                post_batch_resume_token: spec.post_batch_resume_token,
-                provider: if exhausted {
-                    GetMoreRawProvider::Done
-                } else {
-                    GetMoreRawProvider::Idle(Box::new(ImplicitClientSessionHandle(session)))
-                },
-                initial_reply: Some(spec.initial_reply),
+            #[cfg(feature = "opentelemetry")]
+            disable_drop_op_span: false,
+            #[cfg(test)]
+            kill_watcher: None,
+            state: CursorState::new(spec, pin),
+            provider: if exhausted {
+                GetMoreRawProvider::Done
+            } else {
+                GetMoreRawProvider::Idle(Box::new(ImplicitClientSessionHandle(session)))
             },
         }
     }
@@ -172,107 +304,101 @@ impl RawBatchCursor {
         self.state.exhausted
     }
 
-    fn mark_exhausted(&mut self) {
-        self.state.exhausted = true;
-        self.state.pinned_connection = PinnedConnection::Unpinned;
+    pub(crate) fn has_next(&self) -> bool {
+        self.state.has_next()
+    }
+
+    pub(crate) fn post_batch_resume_token(&self) -> Option<&ResumeToken> {
+        self.state.post_batch_resume_token.as_ref()
+    }
+
+    pub(crate) fn address(&self) -> &ServerAddress {
+        &self.state.info.address
+    }
+
+    pub(crate) fn set_drop_address(&mut self, address: ServerAddress) {
+        self.drop_address = Some(address);
+    }
+
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) fn disable_drop_op_span(&mut self) {
+        self.disable_drop_op_span = true;
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_kill_watcher(&mut self, tx: oneshot::Sender<()>) {
+        assert!(
+            self.kill_watcher.is_none(),
+            "cursor already has a kill_watcher"
+        );
+        self.kill_watcher = Some(tx);
+    }
+
+    /// Extracts the stored implicit [`ClientSession`], if any.
+    pub(crate) fn take_implicit_session(&mut self) -> Option<ClientSession> {
+        self.provider.take_implicit_session()
+    }
+
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) fn set_span(&mut self, span: Option<crate::otel::OpSpan>) {
+        self.state.span = span;
+    }
+
+    #[cfg(all(test, feature = "opentelemetry"))]
+    pub(crate) fn id(&self) -> i64 {
+        self.state.info.id
     }
 }
 
 impl Stream for RawBatchCursor {
     type Item = Result<RawBatch>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            // If a getMore is in flight, poll it and update state.
-            if let Some(future) = self.state.provider.executing_future() {
-                match Pin::new(future).poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(get_more_out) => {
-                        match get_more_out.result {
-                            Ok(out) => {
-                                self.state.initial_reply = Some(out.raw_reply);
-                                self.state.post_batch_resume_token = out.post_batch_resume_token;
-                                if out.exhausted {
-                                    self.mark_exhausted();
-                                }
-                                if out.id != 0 {
-                                    self.info.id = out.id;
-                                }
-                                self.info.ns = out.ns;
-                            }
-                            Err(e) => {
-                                if matches!(*e.kind, ErrorKind::Command(ref ce) if ce.code == 43 || ce.code == 237)
-                                {
-                                    self.mark_exhausted();
-                                }
-                                let exhausted_now = self.state.exhausted;
-                                self.state
-                                    .provider
-                                    .clear_execution(get_more_out.session, exhausted_now);
-                                return Poll::Ready(Some(Err(e)));
-                            }
-                        }
-                        let exhausted_now = self.state.exhausted;
-                        self.state
-                            .provider
-                            .clear_execution(get_more_out.session, exhausted_now);
-                    }
-                }
-            }
-
-            // Yield any buffered reply.
-            if let Some(reply) = self.state.initial_reply.take() {
-                return Poll::Ready(Some(Ok(RawBatch::new(reply))));
-            }
-
-            // If not exhausted and the connection is valid, start a getMore and iterate.
-            if !self.state.exhausted
-                && !matches!(self.state.pinned_connection, PinnedConnection::Invalid(_))
-            {
-                let info = self.info.clone();
-                let client = self.client.clone();
-                let state = &mut self.state;
-                state
-                    .provider
-                    .start_execution(info, client, state.pinned_connection.handle());
-                continue;
-            }
-
-            // Otherwise, we're done.
-            return Poll::Ready(None);
-        }
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        this.state
+            .poll_next_batch(&mut this.provider, &this.client, cx)
     }
 }
 
 impl Drop for RawBatchCursor {
     fn drop(&mut self) {
-        if self.is_exhausted() {
+        if self.is_exhausted() || self.state.pinned_connection.is_invalid() {
             return;
         }
-        kill_cursor(
-            self.client.clone(),
-            &mut self.drop_token,
-            &self.info.ns,
-            self.info.id,
-            self.state.pinned_connection.replicate(),
+        self.drop_token.spawn(kill_cursor(
+            self.client.collection(&self.state.info.ns),
+            self.state.info.id,
+            self.state.pinned_connection.handle().map(|h| h.replicate()),
             self.drop_address.take(),
+            #[cfg(feature = "opentelemetry")]
+            self.disable_drop_op_span
+                .then(crate::otel::OpSpan::disabled),
             #[cfg(test)]
-            None,
-        );
+            self.kill_watcher.take(),
+        ));
     }
 }
 
 /// A raw batch cursor that was created with a [`ClientSession`] and must be iterated using one.
-#[derive(Debug)]
 pub struct SessionRawBatchCursor {
     client: Client,
     drop_token: AsyncDropToken,
-    info: CursorInformation,
-    exhausted: bool,
-    pinned_connection: PinnedConnection,
-    post_batch_resume_token: Option<ResumeToken>,
-    initial_reply: Option<RawDocumentBuf>,
+    state: CursorState,
     drop_address: Option<ServerAddress>,
+    #[cfg(feature = "opentelemetry")]
+    disable_drop_op_span: bool,
+    #[cfg(test)]
+    kill_watcher: Option<oneshot::Sender<()>>,
+}
+
+impl Debug for SessionRawBatchCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRawBatchCursor").finish()
+    }
 }
 
 impl super::NewCursor for SessionRawBatchCursor {
@@ -292,16 +418,15 @@ impl SessionRawBatchCursor {
         spec: CursorSpecification,
         pinned: Option<PinnedConnectionHandle>,
     ) -> Self {
-        let exhausted = spec.info.id == 0;
         Self {
             drop_token: client.register_async_drop(),
             client,
-            info: spec.info,
-            exhausted,
-            pinned_connection: PinnedConnection::new(pinned),
-            post_batch_resume_token: spec.post_batch_resume_token,
-            initial_reply: Some(spec.initial_reply),
+            state: CursorState::new(spec, pinned),
             drop_address: None,
+            #[cfg(feature = "opentelemetry")]
+            disable_drop_op_span: false,
+            #[cfg(test)]
+            kill_watcher: None,
         }
     }
 
@@ -317,36 +442,62 @@ impl SessionRawBatchCursor {
         }
     }
 
-    #[expect(unused)]
     pub(crate) fn address(&self) -> &ServerAddress {
-        &self.info.address
+        &self.state.info.address
     }
 
-    #[expect(unused)]
     pub(crate) fn set_drop_address(&mut self, address: ServerAddress) {
         self.drop_address = Some(address);
     }
 
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) fn disable_drop_op_span(&mut self) {
+        self.disable_drop_op_span = true;
+    }
+
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.exhausted
+        self.state.exhausted
+    }
+
+    pub(crate) fn post_batch_resume_token(&self) -> Option<&ResumeToken> {
+        self.state.post_batch_resume_token.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_kill_watcher(&mut self, tx: oneshot::Sender<()>) {
+        assert!(
+            self.kill_watcher.is_none(),
+            "cursor already has a kill_watcher"
+        );
+        self.kill_watcher = Some(tx);
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) fn set_span(&mut self, span: Option<crate::otel::OpSpan>) {
+        self.state.span = span;
     }
 }
 
 impl Drop for SessionRawBatchCursor {
     fn drop(&mut self) {
-        if self.is_exhausted() {
+        if self.is_exhausted() || self.state.pinned_connection.is_invalid() {
             return;
         }
-        kill_cursor(
-            self.client.clone(),
-            &mut self.drop_token,
-            &self.info.ns,
-            self.info.id,
-            self.pinned_connection.replicate(),
+        self.drop_token.spawn(kill_cursor(
+            self.client.collection(&self.state.info.ns),
+            self.state.info.id,
+            self.state.pinned_connection.handle().map(|h| h.replicate()),
             self.drop_address.take(),
+            #[cfg(feature = "opentelemetry")]
+            self.disable_drop_op_span
+                .then(crate::otel::OpSpan::disabled),
             #[cfg(test)]
-            None,
-        );
+            self.kill_watcher.take(),
+        ));
     }
 }
 
@@ -360,71 +511,15 @@ pub struct SessionRawBatchCursorStream<'cursor, 'session> {
 impl Stream for SessionRawBatchCursorStream<'_, '_> {
     type Item = Result<RawBatch>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            // If a getMore is in flight, poll it and update state.
-            if let Some(future) = self.provider.executing_future() {
-                match Pin::new(future).poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(get_more_out) => {
-                        match get_more_out.result {
-                            Ok(out) => {
-                                if out.exhausted {
-                                    self.parent.exhausted = true;
-                                }
-                                if out.id != 0 {
-                                    self.parent.info.id = out.id;
-                                }
-                                self.parent.info.ns = out.ns;
-                                self.parent.post_batch_resume_token = out.post_batch_resume_token;
-                                // Buffer next reply to yield on following polls.
-                                self.parent.initial_reply = Some(out.raw_reply);
-                            }
-                            Err(e) => {
-                                if matches!(*e.kind, ErrorKind::Command(ref ce) if ce.code == 43 || ce.code == 237)
-                                {
-                                    self.parent.exhausted = true;
-                                }
-                                let exhausted_now = self.parent.exhausted;
-                                self.provider
-                                    .clear_execution(get_more_out.session, exhausted_now);
-                                return Poll::Ready(Some(Err(e)));
-                            }
-                        }
-                        let exhausted_now = self.parent.exhausted;
-                        self.provider
-                            .clear_execution(get_more_out.session, exhausted_now);
-                    }
-                }
-            }
-
-            // Yield any buffered reply.
-            if let Some(reply) = self.parent.initial_reply.take() {
-                return Poll::Ready(Some(Ok(RawBatch::new(reply))));
-            }
-
-            // If not exhausted and the connection is valid, start a getMore and iterate.
-            if !self.parent.exhausted
-                && !matches!(self.parent.pinned_connection, PinnedConnection::Invalid(_))
-            {
-                let info = self.parent.info.clone();
-                let client = self.parent.client.clone();
-                let pinned_owned = self
-                    .parent
-                    .pinned_connection
-                    .handle()
-                    .map(|c| c.replicate());
-                let pinned_ref = pinned_owned.as_ref();
-                self.provider.start_execution(info, client, pinned_ref);
-                continue;
-            }
-
-            // Otherwise, we're done.
-            return Poll::Ready(None);
-        }
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        this.parent
+            .state
+            .poll_next_batch(&mut this.provider, &this.parent.client, cx)
     }
 }
 
+#[derive(Debug)]
 struct GetMoreRawResultAndSession<S> {
     result: Result<crate::results::GetMoreResult>,
     session: S,
@@ -434,6 +529,17 @@ enum GetMoreRawProvider<'s, S> {
     Executing(BoxFuture<'s, GetMoreRawResultAndSession<S>>),
     Idle(Box<S>),
     Done,
+}
+
+impl GetMoreRawProvider<'static, ImplicitClientSessionHandle> {
+    /// Extracts the stored implicit [`ClientSession`], if any.
+    /// The provider cannot be started again after this call.
+    fn take_implicit_session(&mut self) -> Option<ClientSession> {
+        match self {
+            Self::Idle(session) => session.take_implicit_session(),
+            Self::Executing(..) | Self::Done => None,
+        }
+    }
 }
 
 impl<'s, S: ClientSessionHandle<'s>> GetMoreRawProvider<'s, S> {
@@ -458,17 +564,23 @@ impl<'s, S: ClientSessionHandle<'s>> GetMoreRawProvider<'s, S> {
         info: CursorInformation,
         client: Client,
         pinned_connection: Option<&PinnedConnectionHandle>,
+        #[cfg(feature = "opentelemetry")] span: Option<crate::otel::OpSpan>,
     ) {
         take_mut::take(self, |this| {
             if let Self::Idle(mut session) = this {
                 let pinned = pinned_connection.map(|c| c.replicate());
                 let fut = Box::pin(async move {
-                    let get_more = GetMore::new(info, pinned.as_ref());
+                    let mut get_more = GetMore::new(info, pinned.as_ref());
+                    let mut context = ExecutionContext::explicit(session.borrow_mut());
+                    #[cfg(feature = "opentelemetry")]
+                    {
+                        context.span = span;
+                    }
                     let res = client
-                        .execute_operation(get_more, session.borrow_mut())
+                        .execute_operation_with_details(&mut get_more, &mut context)
                         .await;
                     GetMoreRawResultAndSession {
-                        result: res,
+                        result: res.map(|d| d.output),
                         session: *session,
                     }
                 });
@@ -506,4 +618,41 @@ mod tests {
         let docs: Vec<_> = batch.doc_slices().unwrap().into_iter().collect();
         assert_eq!(docs.len(), 2);
     }
+}
+
+#[derive(Debug)]
+pub(super) struct ImplicitClientSessionHandle(pub(super) Option<ClientSession>);
+
+impl ImplicitClientSessionHandle {
+    fn take_implicit_session(&mut self) -> Option<ClientSession> {
+        self.0.take()
+    }
+}
+
+impl ClientSessionHandle<'_> for ImplicitClientSessionHandle {
+    fn is_implicit(&self) -> bool {
+        true
+    }
+
+    fn borrow_mut(&mut self) -> Option<&mut ClientSession> {
+        self.0.as_mut()
+    }
+}
+
+pub(super) struct ExplicitClientSessionHandle<'a>(pub(super) &'a mut ClientSession);
+
+impl<'a> ClientSessionHandle<'a> for ExplicitClientSessionHandle<'a> {
+    fn is_implicit(&self) -> bool {
+        false
+    }
+
+    fn borrow_mut(&mut self) -> Option<&mut ClientSession> {
+        Some(self.0)
+    }
+}
+
+pub(super) trait ClientSessionHandle<'a>: Send + 'a {
+    fn is_implicit(&self) -> bool;
+
+    fn borrow_mut(&mut self) -> Option<&mut ClientSession>;
 }

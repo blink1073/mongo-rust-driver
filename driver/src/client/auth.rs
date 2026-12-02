@@ -93,8 +93,6 @@ pub enum AuthMechanism {
     /// equivalent environment variable value in your script or application. Alternatively, you
     /// can create an AWS profile specifically for your MongoDB credentials and set the
     /// `AWS_PROFILE` environment variable to that profile name.
-    ///
-    /// Note: Only server versions 4.4+ support AWS authentication.
     #[cfg(feature = "aws-auth")]
     MongoDbAws,
 
@@ -177,31 +175,54 @@ impl AuthMechanism {
                 Ok(())
             }
             AuthMechanism::Plain => {
-                if credential.username.is_none() {
-                    return Err(ErrorKind::InvalidArgument {
-                        message: "No username provided for PLAIN authentication".to_string(),
-                    }
-                    .into());
+                let Some(ref username) = credential.username else {
+                    return Err(Error::invalid_argument(
+                        "No username provided for PLAIN authentication",
+                    ));
+                };
+                if username.is_empty() {
+                    return Err(Error::invalid_argument(
+                        "Username for PLAIN authentication must be non-empty",
+                    ));
+                }
+                if username.as_bytes().contains(&0) {
+                    return Err(Error::invalid_argument(
+                        "PLAIN authentication username cannot contain NUL characters",
+                    ));
                 }
 
-                if credential.username.as_deref() == Some("") {
-                    return Err(ErrorKind::InvalidArgument {
-                        message: "Username for PLAIN authentication must be non-empty".to_string(),
-                    }
-                    .into());
-                }
-
-                if credential.password.is_none() {
-                    return Err(ErrorKind::InvalidArgument {
-                        message: "No password provided for PLAIN authentication".to_string(),
-                    }
-                    .into());
+                let Some(ref password) = credential.password else {
+                    return Err(Error::invalid_argument(
+                        "No password provided for PLAIN authentication",
+                    ));
+                };
+                if password.as_bytes().contains(&0) {
+                    return Err(Error::invalid_argument(
+                        "PLAIN authentication password cannot contain NUL characters",
+                    ));
                 }
 
                 Ok(())
             }
             #[cfg(feature = "aws-auth")]
             AuthMechanism::MongoDbAws => {
+                if credential.username.is_some() || credential.password.is_some() {
+                    crate::log_warning!(
+                        "URI credentials for MONGODB-AWS are deprecated and will be removed in \
+                         4.0."
+                    );
+                }
+                if credential
+                    .mechanism_properties
+                    .as_ref()
+                    .is_some_and(|mp| mp.contains_key(aws::AWS_SESSION_TOKEN))
+                {
+                    crate::log_warning!(
+                        "Auth mechanism {:?} for MONGODB-AWS is deprecated and will be removed in \
+                         4.0.",
+                        aws::AWS_SESSION_TOKEN
+                    );
+                }
                 if credential.username.is_some() && credential.password.is_none() {
                     return Err(ErrorKind::InvalidArgument {
                         message: "Username cannot be provided without password for MONGODB-AWS \
@@ -410,7 +431,7 @@ impl FromStr for AuthMechanism {
             .into()),
 
             _ => Err(ErrorKind::InvalidArgument {
-                message: format!("invalid mechanism string: {str}"),
+                message: "invalid authentication mechanism".to_string(),
             }
             .into()),
         }
@@ -494,6 +515,13 @@ pub struct Credential {
     #[derive_where(skip)]
     #[builder(default)]
     pub oidc_callback: oidc::Callback,
+
+    /// A custom AWS credential provider.
+    #[cfg(feature = "aws-auth")]
+    #[serde(skip)]
+    #[derive_where(skip)]
+    #[builder(default)]
+    pub aws_credential_provider: Option<aws_credential_types::provider::SharedCredentialsProvider>,
 }
 
 impl Credential {
@@ -592,7 +620,6 @@ impl Debug for Credential {
 }
 
 /// Contains the first client message sent as part of the authentication handshake.
-#[derive(Debug)]
 pub(crate) enum ClientFirst {
     Scram(ScramVersion, scram::ClientFirst),
     X509(Box<Command>),
@@ -646,7 +673,7 @@ fn mac<M: Mac + KeyInit>(
     input: &[u8],
     auth_mechanism: &str,
 ) -> Result<impl AsRef<[u8]>> {
-    let mut mac = <M as Mac>::new_from_slice(key)
+    let mut mac = <M as KeyInit>::new_from_slice(key)
         .map_err(|_| Error::unknown_authentication_error(auth_mechanism))?;
     mac.update(input);
     Ok(mac.finalize().into_bytes())
