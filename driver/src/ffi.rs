@@ -28,5 +28,6 @@ pub mod insert;
 mod runtime;
 pub mod update;
 pub mod session;
+pub mod sync_ops;
 pub mod types;
 mod utils;
