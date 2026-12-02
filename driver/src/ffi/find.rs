@@ -180,7 +180,7 @@ pub struct FindOptions {
 }
 
 /// Parse FFI FindOptions into driver FindOptions.
-unsafe fn parse_find_options(
+pub(super) unsafe fn parse_find_options(
     opts: *const FindOptions,
     ctx: *const OperationContext,
 ) -> crate::error::Result<crate::options::FindOptions> {

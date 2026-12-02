@@ -20,16 +20,23 @@
 
 use std::os::raw::c_char;
 
+use futures_util::stream::StreamExt;
+
 use crate::{
     bson::RawDocumentBuf,
     error::{Error as RustError, Result},
-    ffi::utils::c_char_to_str,
+    ffi::{
+        cursor::FfiCursor,
+        find::parse_find_options,
+        utils::c_char_to_str,
+    },
     options::{InsertOneOptions, RunCommandOptions},
 };
 
 use super::{
     client::MongoClient,
     error::Error,
+    find::FindOptions,
     insert::InsertOneResult,
     types::{Bson, BsonValue, ContextExt, OperationContext, OwnedBson, OwnedBsonValue},
 };
@@ -186,6 +193,151 @@ pub unsafe extern "C" fn mongo_run_command_sync(
             // Transfer buffer ownership to the caller: the wrapper must
             // not drop, or it would free the bytes just handed out.
             std::mem::forget(owned);
+            0
+        }
+        Err(e) => {
+            boxed_error(out_error, &e);
+            -1
+        }
+    }
+}
+
+/// Find a single document and block the calling thread until it completes.
+///
+/// Synchronous counterpart of iterating `find(limit=1)`: one round trip,
+/// the server exhausts the cursor in the first response (limit = 1), so
+/// no killCursors follows and the Python side never touches cursor
+/// machinery or the callback bridge.
+///
+/// # Safety
+///
+/// - `client` must be a valid pointer returned from `mongo_client_new`
+/// - `db_name`/`coll_name` must be valid null-terminated C strings
+/// - `filter` can be null (match everything) or a valid BSON document
+/// - `opts` must be a valid FindOptions (its `limit` is forced to 1)
+/// - On success (0), `*out_data`/`*out_len` own a buffer the caller must
+///   free with `mongo_result_buffer_free`; a null `*out_data` with
+///   `*out_len == 0` means no document matched
+/// - On failure (-1), `*out_error` owns an Error the caller must free
+///   with `error_free`
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mongo_find_one_sync(
+    client: *mut MongoClient,
+    ctx: *const OperationContext,
+    db_name: *const c_char,
+    coll_name: *const c_char,
+    filter: *const Bson,
+    opts: *const FindOptions,
+    out_data: *mut *const u8,
+    out_len: *mut usize,
+    out_error: *mut *mut Error,
+) -> i32 {
+    if out_data.is_null() || out_len.is_null() || out_error.is_null() {
+        return -1;
+    }
+
+    let client_ref = match (!client.is_null()).then(|| unsafe { &*client }) {
+        Some(client_ref) => client_ref,
+        None => {
+            boxed_error(
+                out_error,
+                &RustError::invalid_argument("client cannot be null"),
+            );
+            return -1;
+        }
+    };
+
+    let outcome: Result<Option<(usize, usize)>> = (|| {
+        let db_name_str = c_char_to_str(db_name)?
+            .ok_or_else(|| RustError::invalid_argument("db_name cannot be null"))?;
+        let coll_name_str = c_char_to_str(coll_name)?
+            .ok_or_else(|| RustError::invalid_argument("coll_name cannot be null"))?;
+        let coll = client_ref
+            .client
+            .database(db_name_str)
+            .collection::<crate::bson::Document>(coll_name_str);
+
+        // filter can be null: match everything (mirrors mongo_find).
+        let filter_doc = if filter.is_null() {
+            crate::bson::doc! {}
+        } else {
+            let filter_ref = unsafe { &*filter };
+            filter_ref.as_raw_doc()?.try_into()?
+        };
+
+        if opts.is_null() {
+            return Err(RustError::invalid_argument(
+                "find options cannot be null",
+            ));
+        }
+        // Bitwise copy of the POD options struct (no Drop), then force
+        // limit = 1: the server marks the cursor exhausted in the first
+        // response.
+        let mut opts_copy = unsafe { std::ptr::read(opts) };
+        opts_copy.limit = 1;
+        let options = parse_find_options(&opts_copy, ctx)?;
+
+        let mut session_ref = ctx.session();
+        Ok((coll, filter_doc, options, session_ref))
+    })()
+    .and_then(|(coll, filter_doc, options, mut session_ref)| {
+        block_on_result(&client_ref.runtime, async move {
+            let action = coll.find(filter_doc).with_options(options);
+            let mut cursor = match session_ref.as_deref_mut() {
+                None => FfiCursor::Base(action.batch().await?),
+                Some(session) => {
+                    FfiCursor::Session(action.session(session).batch().await?)
+                }
+            };
+            let first = match &mut cursor {
+                FfiCursor::Base(c) => c.next().await,
+                FfiCursor::Session(c) => {
+                    c.stream(session_ref.as_deref_mut().expect("session present"))
+                        .next()
+                        .await
+                }
+            };
+            match first {
+                Some(raw_batch) => {
+                    let raw_batch = raw_batch?;
+                    // RawArray iterates by reference (see
+                    // BsonArray::from_batch); take the first document.
+                    for bson_ref in raw_batch.doc_slices()? {
+                        let bson_ref = bson_ref?;
+                        let Some(doc) = bson_ref.as_document() else {
+                            return Err(RustError::invalid_response(
+                                "unexpected non-document in cursor batch array",
+                            ));
+                        };
+                        // Copy the document bytes out; the source batch
+                        // dies with the cursor at the end of this block.
+                        let owned = OwnedBson::from_raw(doc);
+                        // Pack as usizes: OwnedBson holds a raw pointer,
+                        // which is not Send.
+                        let parts = (owned.0.data as usize, owned.0.len);
+                        std::mem::forget(owned);
+                        return Ok(Some(parts));
+                    }
+                    Ok(None)
+                }
+                None => Ok(None),
+            }
+        })
+    });
+
+    match outcome {
+        Ok(Some((data, len))) => {
+            unsafe {
+                *out_data = data as *const u8;
+                *out_len = len;
+            }
+            0
+        }
+        Ok(None) => {
+            unsafe {
+                *out_data = std::ptr::null();
+                *out_len = 0;
+            }
             0
         }
         Err(e) => {
