@@ -4,13 +4,26 @@
 //! across all MongoClient instances created through the FFI. The runtime is
 //! created on first client creation and destroyed when the last client is destroyed.
 
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock, Weak,
+};
 
 use tokio::runtime::Runtime;
 
 /// Global weak reference to the FFI runtime.
 /// Using Weak allows the runtime to be dropped when all MongoClient instances are destroyed.
 static RUNTIME: OnceLock<Mutex<Weak<Runtime>>> = OnceLock::new();
+
+/// Whether the acquired runtime is current-thread (PYTHON-6301 experiment:
+/// MONGODB_FFI_CURRENT_THREAD_RUNTIME=1). The synchronous entry points
+/// must drive the runtime inline (block_on) in that mode — spawn +
+/// blocking_recv would never be polled.
+static CURRENT_THREAD: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_current_thread() -> bool {
+    CURRENT_THREAD.load(Ordering::Relaxed)
+}
 
 /// Get a reference to the global runtime, creating it if necessary.
 ///
@@ -28,7 +41,25 @@ pub(super) fn acquire_runtime() -> Arc<Runtime> {
         return runtime;
     }
 
-    let runtime = Arc::new(Runtime::new().expect("Failed to create Tokio runtime for FFI"));
+    // PYTHON-6301 experiment: an env-gated current-thread runtime lets the
+    // calling thread drive the operation inline (own I/O driver, no
+    // cross-thread handoff). Single-threaded only — concurrent block_on
+    // from multiple Python threads is the design work this experiment
+    // is scoping.
+    let runtime = if std::env::var("MONGODB_FFI_CURRENT_THREAD_RUNTIME")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        CURRENT_THREAD.store(true, Ordering::Relaxed);
+        Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to create current-thread Tokio runtime for FFI"),
+        )
+    } else {
+        Arc::new(Runtime::new().expect("Failed to create Tokio runtime for FFI"))
+    };
     *guard = Arc::downgrade(&runtime);
     runtime
 }

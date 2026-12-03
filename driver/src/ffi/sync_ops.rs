@@ -77,25 +77,47 @@ pub unsafe extern "C" fn mongo_owned_bson_value_free(value: *mut OwnedBsonValue)
     drop(owned);
 }
 
-/// Run `fut` on the runtime and block the calling thread on a oneshot
-/// receiver (PYTHON-6301).
+/// Run `fut` to completion while blocking the calling thread (PYTHON-6301).
 ///
-/// `Runtime::block_on` would drive the future on this foreign (Python)
-/// thread, paying a cross-thread park/unpark at EVERY await point (pool
-/// checkout, socket write, socket read) through tokio's foreign-thread
-/// parker — measured ~28% slower per op than the callback path on
-/// loopback. Spawning instead runs the whole operation on a runtime
-/// worker with a local I/O driver, and the calling thread parks exactly
-/// once on the oneshot: no bridge, no callback, no GIL handoff.
+/// On the default multi-thread runtime the operation is spawned onto a
+/// worker (local I/O driver) and the calling thread parks exactly once on
+/// a oneshot receiver: no bridge, no callback, no GIL handoff. On the
+/// env-gated current-thread runtime the calling thread drives the future
+/// inline with its own I/O driver — zero cross-thread handoffs, the
+/// C-driver model (single-threaded experiment only; multi-thread
+/// `block_on` measured 28% slower per op and is not used).
 fn block_on_result<T, F>(runtime: &tokio::runtime::Runtime, fut: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
 {
+    if super::runtime::is_current_thread() {
+        // The spawned-task/oneshot pattern would deadlock here: nothing
+        // polls the runtime unless this thread drives it.
+        return runtime.block_on(fut);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     runtime.spawn(async move {
         let _ = tx.send(fut.await);
     });
+    // PYTHON-6301 experiment: MONGODB_FFI_SPIN=1 busy-polls the oneshot
+    // instead of parking, isolating the futex-wake component of the
+    // handoff from the spawn/scheduler component. Burns CPU for the
+    // whole wait; measurement only.
+    if std::env::var("MONGODB_FFI_SPIN").map(|v| v == "1").unwrap_or(false) {
+        let mut rx = rx;
+        loop {
+            match rx.try_recv() {
+                Ok(result) => return result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    std::hint::spin_loop();
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("runtime dropped before operation completed")
+                }
+            }
+        }
+    }
     // The client holds the runtime's Arc, so the send always happens
     // before the runtime can be dropped.
     rx.blocking_recv()
