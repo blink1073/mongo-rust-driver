@@ -151,7 +151,7 @@ pub unsafe extern "C" fn mongo_run_command_sync(
         }
     };
 
-    let outcome: Result<crate::bson::Document> = (|| {
+    let outcome: Result<crate::bson::RawDocumentBuf> = (|| {
         if command.is_null() {
             return Err(RustError::invalid_argument("command cannot be null"));
         }
@@ -179,13 +179,17 @@ pub unsafe extern "C" fn mongo_run_command_sync(
             if let Some(session) = session_ref {
                 action = action.session(session);
             }
-            action.await
+            // Keep the reply raw end to end: parsing into a Document tree
+            // (the default RunCommand action) only to re-serialize in
+            // OwnedBson::from_doc doubles the per-reply conversion work
+            // (cf. mongo-c-driver PR 2620).
+            action.as_raw().await
         })
     });
 
     match outcome {
         Ok(result) => {
-            let owned = OwnedBson::from_doc(&result);
+            let owned = OwnedBson::from_raw(&result);
             unsafe {
                 *out_data = owned.0.data;
                 *out_len = owned.0.len;

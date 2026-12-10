@@ -95,12 +95,15 @@ pub unsafe extern "C" fn mongo_run_command(
         if let Some(session) = session_ref {
             action = action.session(session);
         }
-        let result = action.await;
+        // Keep the reply raw end to end: the default RunCommand action
+        // parses into a Document tree only for OwnedBson::from_doc to
+        // re-serialize it (cf. mongo-c-driver PR 2620).
+        let result = action.as_raw().await;
 
         let userdata = userdata_ptr as *mut c_void;
         with_callback(callback, userdata, dispatcher, || {
             let result = result?;
-            Ok(OwnedBson::from_doc(&result))
+            Ok(OwnedBson::from_raw(&result))
         });
     });
 }
