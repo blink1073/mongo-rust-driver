@@ -11,23 +11,24 @@
 //!
 //! See `docs/ffi.md` for the complete design specification.
 
+pub mod aggregate;
+pub mod bulk_write;
 pub mod client;
 pub mod command;
+pub mod count;
 pub mod cursor;
-pub mod drop;
+pub mod delete;
 pub mod dispatch;
+pub mod distinct;
+pub mod drop;
 pub mod error;
 pub mod event;
 pub mod find;
-pub mod aggregate;
-pub mod count;
-pub mod delete;
-pub mod distinct;
 pub mod find_one;
 pub mod insert;
 mod runtime;
-pub mod update;
 pub mod session;
 pub mod sync_ops;
 pub mod types;
+pub mod update;
 mod utils;
