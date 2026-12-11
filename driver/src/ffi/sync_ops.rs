@@ -87,15 +87,52 @@ pub unsafe extern "C" fn mongo_owned_bson_value_free(value: *mut OwnedBsonValue)
 /// loopback. Spawning instead runs the whole operation on a runtime
 /// worker with a local I/O driver, and the calling thread parks exactly
 /// once on the oneshot: no bridge, no callback, no GIL handoff.
+///
+/// Two env-gated experiment modes (PYTHON-6301, read once per process):
+/// - `MONGODB_FFI_SYNC_BLOCK_ON=1`: drive the future on the calling
+///   thread via the multi-thread runtime's handle (the workers' driver
+///   watches the socket; the caller's park is woken directly). No
+///   spawn, no oneshot.
+/// - `MONGODB_FFI_SYNC_SPIN_US=<micros>`: busy-poll the oneshot for
+///   that long before parking (a hybrid between the full spin that F7
+///   measured at -14% and the plain park).
 fn block_on_result<T, F>(runtime: &tokio::runtime::Runtime, fut: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
 {
+    static BLOCK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SPIN_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let block_on = *BLOCK_ON.get_or_init(|| std::env::var("MONGODB_FFI_SYNC_BLOCK_ON").is_ok());
+    if block_on {
+        return runtime.handle().block_on(fut);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     runtime.spawn(async move {
         let _ = tx.send(fut.await);
     });
+    let spin_us = *SPIN_US.get_or_init(|| {
+        std::env::var("MONGODB_FFI_SYNC_SPIN_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    if spin_us > 0 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(spin_us);
+        let mut rx = rx;
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(result) => return result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => std::hint::spin_loop(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("runtime dropped before operation completed")
+                }
+            }
+        }
+        return rx
+            .blocking_recv()
+            .expect("runtime dropped before operation completed");
+    }
     // The client holds the runtime's Arc, so the send always happens
     // before the runtime can be dropped.
     rx.blocking_recv()
