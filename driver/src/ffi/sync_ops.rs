@@ -188,6 +188,57 @@ pub unsafe extern "C" fn mongo_run_command_sync(
         }
     };
 
+    // The synchronous socket fast path prototype (FINDINGS F19): raw
+    // blocking sockets, env-gated, noauth/nossl clients, no session, no
+    // read preference. Anything the fast path does not cover falls
+    // through to the normal spawned path.
+    static SYNC_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SYNC_FAST.get_or_init(|| std::env::var("MONGODB_FFI_SYNC_FAST").is_ok()) {
+        if let Some(pool) = &client_ref.fast_pool {
+            let has_session = !context.is_null() && context.session().is_some();
+            let has_rp = if context.is_null() {
+                false
+            } else {
+                context.read_preference().map_or(true, |rp| rp.is_some())
+            };
+            if !has_session && !has_rp && !db_name.is_null() && !command.is_null() {
+                if let Ok(Some(db_str)) = unsafe { c_char_to_str(db_name) } {
+                    let command_bson = unsafe { &*command };
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(command_bson.data, command_bson.len)
+                    };
+                    match super::sync_fast::run_command(pool, db_str, bytes) {
+                        Ok(reply) => {
+                            match crate::bson::RawDocument::from_bytes(&reply) {
+                                Ok(raw) => {
+                                    let owned = OwnedBson::from_raw(raw);
+                                    unsafe {
+                                        *out_data = owned.0.data;
+                                        *out_len = owned.0.len;
+                                    }
+                                    // Transfer buffer ownership to the caller.
+                                    std::mem::forget(owned);
+                                    return 0;
+                                }
+                                Err(e) => {
+                                    boxed_error(
+                                        out_error,
+                                        &RustError::invalid_argument(e.to_string()),
+                                    );
+                                    return -1;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            boxed_error(out_error, &e);
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let outcome: Result<crate::bson::RawDocumentBuf> = (|| {
         if command.is_null() {
             return Err(RustError::invalid_argument("command cannot be null"));

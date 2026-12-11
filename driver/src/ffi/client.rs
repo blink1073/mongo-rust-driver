@@ -46,6 +46,10 @@ pub struct MongoClient {
     pub(super) client: Client,
     pub(super) runtime: Arc<Runtime>,
     pub(super) dispatcher: Option<Dispatcher>,
+    /// The synchronous socket fast path prototype (FINDINGS F19):
+    /// present only when MONGODB_FFI_SYNC_FAST is set and the client is
+    /// noauth, no TLS, and not load-balanced.
+    pub(super) fast_pool: Option<Arc<super::sync_fast::FastPool>>,
 }
 
 /// Create a new MongoClient. Returns pointer on success, null on error.
@@ -89,6 +93,13 @@ pub unsafe extern "C" fn mongo_client_new(
                         client,
                         runtime,
                         dispatcher: None,
+                        fast_pool: unsafe {
+                            super::sync_fast::FastPool::maybe_new(
+                                connection_settings,
+                                auth_settings,
+                                tls_settings,
+                            )
+                        },
                     };
                     Box::into_raw(Box::new(inner)) as *mut MongoClient
                 }

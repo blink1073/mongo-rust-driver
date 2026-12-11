@@ -28,6 +28,7 @@ pub mod find_one;
 pub mod insert;
 mod runtime;
 pub mod session;
+pub mod sync_fast;
 pub mod sync_ops;
 pub mod types;
 pub mod update;
