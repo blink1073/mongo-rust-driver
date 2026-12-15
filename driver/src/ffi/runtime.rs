@@ -28,7 +28,23 @@ pub(super) fn acquire_runtime() -> Arc<Runtime> {
         return runtime;
     }
 
-    let runtime = Arc::new(Runtime::new().expect("Failed to create Tokio runtime for FFI"));
+    // MONGODB_FFI_WORKERS=<n> sizes the shared runtime's worker pool
+    // (experiment knob: the default is one worker per core, which the
+    // F4/F17 records name as the cross-thread contention amplifier).
+    let runtime = match std::env::var("MONGODB_FFI_WORKERS")
+        .ok()
+        .and_then(|workers| workers.parse::<usize>().ok())
+        .filter(|workers| *workers > 0)
+    {
+        Some(workers) => Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .expect("Failed to create Tokio runtime for FFI"),
+        ),
+        None => Arc::new(Runtime::new().expect("Failed to create Tokio runtime for FFI")),
+    };
     *guard = Arc::downgrade(&runtime);
     runtime
 }
