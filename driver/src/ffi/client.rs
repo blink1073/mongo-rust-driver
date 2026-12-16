@@ -223,12 +223,6 @@ unsafe fn build_client_options(
         srv_max_hosts,
     } = &*connection_settings;
 
-    let host_strings = parse_hosts(*hosts)?;
-    let parsed_hosts: Result<Vec<ServerAddress>> = host_strings
-        .iter()
-        .map(|h| ServerAddress::parse(h))
-        .collect();
-
     let credential = if !auth_settings.is_null() {
         // Fully destructure AuthSettings to ensure all fields are handled
         let AuthSettings {
@@ -277,6 +271,67 @@ unsafe fn build_client_options(
     } else {
         None
     };
+
+    // A hosts string carrying a mongodb scheme routes through the
+    // crate's URI parser: the mongodb+srv:// scheme's SRV resolution
+    // and its implied TLS live only there (ClientOptions has no field
+    // that turns SRV on), and auth in the URI comes with it. The
+    // explicitly passed settings structs and set numeric fields
+    // overlay on top; everything else keeps the URI's value. The SRV
+    // lookup is async, so the parse runs on the shared runtime.
+    let hosts_str = match c_char_to_string(*hosts)? {
+        Some(s) => s,
+        None => {
+                return Err(crate::error::Error::invalid_argument("No hosts provided"));
+            }
+    };
+    if hosts_str.starts_with("mongodb+srv://") || hosts_str.starts_with("mongodb://") {
+        let runtime = super::runtime::acquire_runtime();
+        let mut options = runtime.block_on(ClientOptions::parse(hosts_str).into_future())?;
+        options.credential = credential;
+        options.tls = tls;
+        if let Some(v) = i32_to_option_u32(*max_pool_size) {
+            options.max_pool_size = Some(v);
+        }
+        if let Some(v) = i32_to_option_u32(*min_pool_size) {
+            options.min_pool_size = Some(v);
+        }
+        if let Some(v) = i64_to_duration_ms(*connect_timeout_ms) {
+            options.connect_timeout = Some(v);
+        }
+        if let Some(v) = i64_to_duration_ms(*server_selection_timeout_ms) {
+            options.server_selection_timeout = Some(v);
+        }
+        if let Some(v) = i64_to_duration_ms(*local_threshold_ms) {
+            options.local_threshold = Some(v);
+        }
+        if let Some(v) = i64_to_duration_ms(*heartbeat_frequency_ms) {
+            options.heartbeat_freq = Some(v);
+        }
+        if let Some(v) = c_char_to_string(*app_name)? {
+            options.app_name = Some(v.to_string());
+        }
+        if let Some(v) = c_char_to_string(*replica_set)? {
+            options.repl_set_name = Some(v.to_string());
+        }
+        if let Some(v) = c_char_to_string(*srv_service_name)? {
+            options.srv_service_name = Some(v.to_string());
+        }
+        if let Some(v) = i32_to_option_u32(*srv_max_hosts) {
+            options.srv_max_hosts = Some(v);
+        }
+        if *read_preference_mode != 0 {
+            options.selection_criteria = parse_read_preference_mode(*read_preference_mode)?
+                .map(crate::selection_criteria::SelectionCriteria::ReadPreference);
+        }
+        return Ok(options);
+    }
+
+    let host_strings = parse_hosts(*hosts)?;
+    let parsed_hosts: Result<Vec<ServerAddress>> = host_strings
+        .iter()
+        .map(|h| ServerAddress::parse(h))
+        .collect();
 
     #[cfg(any(
         feature = "zstd-compression",
