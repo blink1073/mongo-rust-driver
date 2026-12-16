@@ -288,8 +288,19 @@ unsafe fn build_client_options(
     if hosts_str.starts_with("mongodb+srv://") || hosts_str.starts_with("mongodb://") {
         let runtime = super::runtime::acquire_runtime();
         let mut options = runtime.block_on(ClientOptions::parse(hosts_str).into_future())?;
-        options.credential = credential;
-        options.tls = tls;
+        // Only overlay the credential and TLS when the caller expressed a
+        // position: NULL auth_settings/tls_settings mean "no explicit
+        // kwargs", and overwriting with None would discard the URI's
+        // embedded credentials and TLS (mongodb+srv:// enables TLS
+        // implicitly; tls=true/tlsCAFile carry it; user:pass@host embeds
+        // the credential) — the core would then connect plaintext or
+        // unauthenticated to a deployment that closes or rejects it.
+        if !auth_settings.is_null() {
+            options.credential = credential;
+        }
+        if !tls_settings.is_null() {
+            options.tls = tls;
+        }
         if let Some(v) = i32_to_option_u32(*max_pool_size) {
             options.max_pool_size = Some(v);
         }
