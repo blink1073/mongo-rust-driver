@@ -103,7 +103,12 @@ impl FastPool {
     }
 
     /// Take an idle socket, or connect a fresh one to the first seed
-    /// that answers hello as a primary.
+    /// that answers hello as a primary. The client's seed list is the
+    /// URI's — the primary may live elsewhere in the replica set (the
+    /// perf host's runner elected the second node while the URI named
+    /// only the first — 6b23d885's failed fast arm), so each rejected
+    /// hello reply's `hosts` array feeds the queue (breadth-first over
+    /// the seeds then the discovered members).
     fn checkout(&self) -> Result<FastStream> {
         if let Ok(mut idle) = self.idle.lock() {
             if let Some(sock) = idle.pop() {
@@ -111,11 +116,22 @@ impl FastPool {
             }
         }
         let mut last_error: Option<Error> = None;
-        for seed in &self.seeds {
-            match self.connect_seed(seed) {
+        let mut queue = self.seeds.clone();
+        let mut i = 0;
+        while i < queue.len() {
+            let seed = queue[i].clone();
+            i += 1;
+            match self.connect_seed(&seed) {
                 Ok(stream) => match handshake(stream) {
                     Ok(stream) => return Ok(stream),
-                    Err((_, e)) => last_error = Some(e),
+                    Err((_, e, discovered)) => {
+                        for host in discovered {
+                            if !queue.contains(&host) {
+                                queue.push(host);
+                            }
+                        }
+                        last_error = Some(e);
+                    }
                 },
                 Err(e) => last_error = Some(e),
             }
@@ -257,8 +273,12 @@ fn read_reply<S: Read + ?Sized>(sock: &mut S) -> std::io::Result<Vec<u8>> {
 
 /// hello handshake on a fresh socket: returns the socket when the peer
 /// answered as a primary (a replica set primary, a mongos, or a
-/// standalone), or the socket plus the reason it was rejected.
-fn handshake(mut sock: FastStream) -> std::result::Result<FastStream, (FastStream, Error)> {
+/// standalone), or the socket plus the reason it was rejected and the
+/// replica set members the reply named (`hosts` — the queue's next
+/// candidates when the seed was not the primary).
+fn handshake(
+    mut sock: FastStream,
+) -> std::result::Result<FastStream, (FastStream, Error, Vec<String>)> {
     // {"hello": 1, "helloOk": true, "$db": "admin"}, hand-encoded:
     // int32 len(41) | 0x10 "hello\0" int32(1) | 0x08 "helloOk\0" 0x01 |
     // 0x02 "$db\0" int32(6) "admin\0" | 0x00
@@ -274,17 +294,17 @@ fn handshake(mut sock: FastStream) -> std::result::Result<FastStream, (FastStrea
         sock.flush()?;
         Ok(())
     })() {
-        return Err((sock, Error::from(ErrorKind::Io(Arc::new(e)))));
+        return Err((sock, Error::from(ErrorKind::Io(Arc::new(e))), Vec::new()));
     }
     let reply = match read_reply(&mut sock) {
         Ok(reply) => reply,
-        Err(e) => return Err((sock, Error::from(ErrorKind::Io(Arc::new(e))))),
+        Err(e) => return Err((sock, Error::from(ErrorKind::Io(Arc::new(e))), Vec::new())),
     };
     let doc = match crate::bson::RawDocumentBuf::from_bytes(reply) {
         Ok(doc) => doc,
         Err(e) => return Err((sock, Error::from(ErrorKind::Io(Arc::new(std::io::Error::other(
             e.to_string(),
-        )))))),
+        )))), Vec::new())),
     };
     let is_primary = doc
         .get("isWritablePrimary")
@@ -301,11 +321,27 @@ fn handshake(mut sock: FastStream) -> std::result::Result<FastStream, (FastStrea
     if is_primary || is_mongos {
         Ok(sock)
     } else {
+        // The replica set's members as the SERVER knows them (a
+        // non-primary hello carries the config); arbiters and passives
+        // are filtered by the primary check itself.
+        let discovered: Vec<String> = doc
+            .get("hosts")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_array())
+            .map(|array| {
+                array
+                    .into_iter()
+                    .filter_map(|e| e.ok().and_then(|v| v.as_str().map(str::to_string)))
+                    .collect()
+            })
+            .unwrap_or_default();
         Err((
             sock,
             Error::from(ErrorKind::Io(Arc::new(std::io::Error::other(
                 "seed is not a writable primary",
             )))),
+            discovered,
         ))
     }
 }
