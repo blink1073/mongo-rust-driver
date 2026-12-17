@@ -67,7 +67,7 @@ pub(crate) async fn tls_connect<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Converts `TlsOptions` into a rustls::ClientConfig.
-fn make_rustls_config(cfg: TlsOptions) -> Result<rustls::ClientConfig> {
+pub(crate) fn make_rustls_config(cfg: TlsOptions) -> Result<rustls::ClientConfig> {
     let mut store = RootCertStore::empty();
     if let Some(path) = cfg.ca_file_path {
         let ders = CertificateDer::pem_file_iter(&path)

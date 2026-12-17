@@ -1,19 +1,30 @@
 //! The synchronous socket fast path prototype (PYTHON-6301, FINDINGS F19).
 //!
 //! Measures the ceiling of a blocking-socket fast path in the driver
-//! core: raw blocking TCP sockets with steady-state OP_MSG framing, no
-//! tokio on the request/reply cycle. Scope: noauth, no TLS, no
-//! sessions, no compression — the perf host's benchmark configuration.
-//! Enabled per client with `MONGODB_FFI_SYNC_FAST=1`; a client with
-//! auth, TLS, or load balancing never gets a pool.
+//! core: raw blocking sockets with steady-state OP_MSG framing, no
+//! tokio on the request/reply cycle. Scope: noauth, no sessions, no
+//! compression — the perf host's benchmark configuration. TLS is
+//! supported (the prototype's extension): rustls StreamOwned over the
+//! blocking socket, the same rustls stack the core uses, driven on the
+//! calling thread; client certificates are not supported (a client
+//! asking for them falls through to the core's path). Enabled per
+//! client with `MONGODB_FFI_SYNC_FAST=1`; a client with auth, client
+//! certificates, or load balancing never gets a pool.
+//!
+//! Two scope notes for the composed tree: command monitoring events do
+//! not fire on the fast path (the ceiling deliberately omits the
+//! monitoring tax — the monitoring test in the driver's suite must run
+//! gate-off), and the module compiles only with the core's `rustls-tls`
+//! feature (the perf-host and test builds all use it).
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::types::{AuthSettings, ConnectionSettings, TlsSettings};
-use super::utils::parse_hosts;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, StreamOwned};
+
 use crate::error::{Error, ErrorKind, Result};
 
 /// The maximum reply accepted: the server's maxMessageSizeByte cap is
@@ -21,27 +32,79 @@ use crate::error::{Error, ErrorKind, Result};
 /// cannot make the prototype allocate beyond it.
 const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
 
+/// A pooled connection: plaintext TCP, or rustls StreamOwned over a
+/// blocking socket. Both implement the blocking semantics the
+/// prototype's ceiling measurement is built on; TLS's handshake and
+/// record framing run on the calling thread, not on tokio.
+pub(crate) enum FastStream {
+    Plain(TcpStream),
+    Tls(StreamOwned<ClientConnection, TcpStream>),
+}
+
+impl FastStream {
+    /// Drive the rustls handshake to completion. The reads and writes
+    /// below would complete it lazily; the explicit loop keeps the
+    /// error surface at the connect site.
+    fn finish_handshake(&mut self) -> std::io::Result<()> {
+        if let FastStream::Tls(tls) = self {
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for FastStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            FastStream::Plain(s) => s.read(buf),
+            FastStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for FastStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            FastStream::Plain(s) => s.write(buf),
+            FastStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            FastStream::Plain(s) => s.flush(),
+            FastStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
 /// Idle checked-in sockets. One pool per client; the pool's lock is
 /// taken once per operation (checkout/checkin), which the ceiling
 /// measurement intends to include.
 pub(crate) struct FastPool {
     seeds: Vec<String>,
-    idle: Mutex<Vec<TcpStream>>,
+    idle: Mutex<Vec<FastStream>>,
     request_id: AtomicU32,
+    /// The rustls client config when the client asked for TLS. Built
+    /// once per client (the CA parsing is the expensive part).
+    tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl FastPool {
-    pub(crate) fn new(seeds: Vec<String>) -> Self {
+    pub(crate) fn new(seeds: Vec<String>, tls_config: Option<Arc<rustls::ClientConfig>>) -> Self {
         Self {
             seeds,
             idle: Mutex::new(Vec::new()),
             request_id: AtomicU32::new(1),
+            tls_config,
         }
     }
 
     /// Take an idle socket, or connect a fresh one to the first seed
     /// that answers hello as a primary.
-    fn checkout(&self) -> Result<TcpStream> {
+    fn checkout(&self) -> Result<FastStream> {
         if let Ok(mut idle) = self.idle.lock() {
             if let Some(sock) = idle.pop() {
                 return Ok(sock);
@@ -49,14 +112,12 @@ impl FastPool {
         }
         let mut last_error: Option<Error> = None;
         for seed in &self.seeds {
-            match TcpStream::connect(seed) {
-                Ok(sock) => match handshake(sock) {
-                    Ok(sock) => return Ok(sock),
+            match self.connect_seed(seed) {
+                Ok(stream) => match handshake(stream) {
+                    Ok(stream) => return Ok(stream),
                     Err((_, e)) => last_error = Some(e),
                 },
-                Err(e) => {
-                    last_error = Some(ErrorKind::Io(Arc::new(e)).into());
-                }
+                Err(e) => last_error = Some(e),
             }
         }
         Err(last_error.unwrap_or_else(|| {
@@ -64,7 +125,38 @@ impl FastPool {
         }))
     }
 
-    fn checkin(&self, sock: TcpStream) {
+    fn connect_seed(&self, seed: &str) -> std::result::Result<FastStream, Error> {
+        let sock = TcpStream::connect(seed)
+            .map_err(|e| Error::from(ErrorKind::Io(Arc::new(e))))?;
+        match &self.tls_config {
+            None => Ok(FastStream::Plain(sock)),
+            Some(config) => {
+                // The SNI name: the seed's host part (an IP or a
+                // hostname; both are valid ServerNames).
+                let host = seed.rsplit_once(':').map(|(h, _)| h).unwrap_or(seed);
+                let name = ServerName::try_from(host.to_string()).map_err(|e| {
+                    ErrorKind::InvalidTlsConfig {
+                        message: format!("invalid TLS server name {host:?}: {e}"),
+                    }
+                })?;
+                let conn = ClientConnection::new(config.clone(), name).map_err(|e| {
+                    ErrorKind::InvalidTlsConfig {
+                        message: format!("TLS connection setup: {e}"),
+                    }
+                })?;
+                let stream = FastStream::Tls(StreamOwned::new(conn, sock));
+                let mut stream = stream;
+                stream.finish_handshake().map_err(|e| {
+                    ErrorKind::Io(Arc::new(std::io::Error::other(format!(
+                        "TLS handshake: {e}"
+                    ))))
+                })?;
+                Ok(stream)
+            }
+        }
+    }
+
+    fn checkin(&self, sock: FastStream) {
         if let Ok(mut idle) = self.idle.lock() {
             if idle.len() < 64 {
                 idle.push(sock);
@@ -129,13 +221,13 @@ fn op_msg_frame(request_id: u32, body: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn read_exact_vec(sock: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+fn read_exact_vec<S: Read + ?Sized>(sock: &mut S, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     sock.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-fn read_reply(sock: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+fn read_reply<S: Read + ?Sized>(sock: &mut S) -> std::io::Result<Vec<u8>> {
     let header = read_exact_vec(sock, 16)?;
     let msg_len = i32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
     if msg_len < 17 || msg_len > MAX_MESSAGE_LEN {
@@ -166,7 +258,7 @@ fn read_reply(sock: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 /// hello handshake on a fresh socket: returns the socket when the peer
 /// answered as a primary (a replica set primary, a mongos, or a
 /// standalone), or the socket plus the reason it was rejected.
-fn handshake(sock: TcpStream) -> std::result::Result<TcpStream, (TcpStream, Error)> {
+fn handshake(mut sock: FastStream) -> std::result::Result<FastStream, (FastStream, Error)> {
     // {"hello": 1, "helloOk": true, "$db": "admin"}, hand-encoded:
     // int32 len(41) | 0x10 "hello\0" int32(1) | 0x08 "helloOk\0" 0x01 |
     // 0x02 "$db\0" int32(6) "admin\0" | 0x00
@@ -176,7 +268,6 @@ fn handshake(sock: TcpStream) -> std::result::Result<TcpStream, (TcpStream, Erro
         b'i', b'n', 0, 0,
     ]
     .to_vec();
-    let mut sock = sock;
     let frame = op_msg_frame(0, &hello_bytes);
     if let Err(e) = (|| -> std::io::Result<()> {
         sock.write_all(&frame)?;
@@ -235,35 +326,42 @@ pub(crate) type SharedFastPool = Arc<FastPool>;
 
 impl FastPool {
     /// Build the client's fast pool when the prototype applies: the
-    /// env gate, no auth, no TLS, not load-balanced, and seeds present.
-    /// Anything else returns None and the client keeps the normal path.
-    pub(crate) unsafe fn maybe_new(
-        connection_settings: *const ConnectionSettings,
-        auth_settings: *const AuthSettings,
-        tls_settings: *const TlsSettings,
+    /// env gate, seeds present, and no client certificates (the
+    /// prototype's TLS scope is server-only verification; a client
+    /// presenting a certificate keeps the core's path). The caller
+    /// refuses credential and load-balanced clients (the parsed
+    /// options' `credential`/`load_balanced`, which cover the kwargs
+    /// and the scheme'd-URI shapes alike). The seeds and TLS options
+    /// come from the PARSED client options — a scheme'd URI's hosts
+    /// and TLS live there post-delegation; the raw settings carry the
+    /// URI string and the explicit kwargs only (a pool built from the
+    /// raw settings misparses the URI as a host list and cannot see
+    /// the URI's TLS — the same clobber class the delegation fix
+    /// closed for the core's path).
+    pub(crate) fn maybe_new(
+        seeds: Vec<String>,
+        tls_options: Option<crate::client::options::TlsOptions>,
     ) -> Option<Arc<FastPool>> {
         if std::env::var("MONGODB_FFI_SYNC_FAST").is_err() {
             return None;
         }
-        if connection_settings.is_null() {
-            return None;
-        }
-        let auth_present = !auth_settings.is_null() && unsafe {
-            let auth = &*auth_settings;
-            !auth.mechanism.is_null() || !auth.username.is_null()
-        };
-        let tls_present = !tls_settings.is_null() && unsafe { (*tls_settings).enabled };
-        if auth_present || tls_present {
-            return None;
-        }
-        let settings = unsafe { &*connection_settings };
-        if settings.load_balanced {
-            return None;
-        }
-        let seeds = unsafe { parse_hosts(settings.hosts) }.ok()?;
         if seeds.is_empty() {
             return None;
         }
-        Some(Arc::new(FastPool::new(seeds)))
+        let tls_config = match tls_options {
+            None => None,
+            Some(opts) => {
+                if opts.cert_key_file_path.is_some() {
+                    // The client certificates are out of the
+                    // prototype's scope: that client keeps the core's
+                    // path.
+                    return None;
+                }
+                Some(Arc::new(
+                    crate::runtime::tls_rustls::make_rustls_config(opts).ok()?,
+                ))
+            }
+        };
+        Some(Arc::new(FastPool::new(seeds, tls_config)))
     }
 }

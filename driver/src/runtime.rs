@@ -18,7 +18,7 @@ pub(crate) mod stream;
 mod tls_openssl;
 #[cfg(any(feature = "rustls-tls", feature = "rustls-tls-aws-lc"))]
 #[cfg_attr(feature = "openssl-tls", allow(unused))]
-mod tls_rustls;
+pub(crate) mod tls_rustls;
 mod worker_handle;
 
 use std::{future::Future, net::SocketAddr, time::Duration};

@@ -48,7 +48,9 @@ pub struct MongoClient {
     pub(super) dispatcher: Option<Dispatcher>,
     /// The synchronous socket fast path prototype (FINDINGS F19):
     /// present only when MONGODB_FFI_SYNC_FAST is set and the client is
-    /// noauth, no TLS, and not load-balanced.
+    /// noauth and not load-balanced. TLS clients get a pool too (the
+    /// fast path's rustls extension); clients with client certificates
+    /// do not.
     pub(super) fast_pool: Option<Arc<super::sync_fast::FastPool>>,
 }
 
@@ -82,6 +84,30 @@ pub unsafe extern "C" fn mongo_client_new(
                     Some(build_command_event_handler(&*command_event_handler));
             }
 
+            // The fast pool's inputs, read from the PARSED options
+            // before with_options consumes them: a scheme'd URI's hosts
+            // and TLS live here post-delegation (the raw settings
+            // carry the URI string and the explicit kwargs only). A
+            // credential (kwargs or URI-embedded) or a load-balanced
+            // client never gets a pool.
+            let fast_seeds: Vec<String> = options
+                .hosts
+                .iter()
+                .filter_map(|sa| match sa {
+                    ServerAddress::Tcp { host, port } => {
+                        Some(format!("{host}:{}", port.unwrap_or(27017)))
+                    }
+                    #[cfg(unix)]
+                    ServerAddress::Unix { .. } => None,
+                })
+                .collect();
+            let fast_tls: Option<TlsOptions> = match &options.tls {
+                Some(Tls::Enabled(tls_opts)) => Some(tls_opts.clone()),
+                _ => None,
+            };
+            let fast_refused =
+                options.credential.is_some() || options.load_balanced.unwrap_or(false);
+
             let runtime = acquire_runtime();
 
             // Client::with_options spawns tasks, so it needs a runtime context
@@ -93,12 +119,10 @@ pub unsafe extern "C" fn mongo_client_new(
                         client,
                         runtime,
                         dispatcher: None,
-                        fast_pool: unsafe {
-                            super::sync_fast::FastPool::maybe_new(
-                                connection_settings,
-                                auth_settings,
-                                tls_settings,
-                            )
+                        fast_pool: if fast_refused {
+                            None
+                        } else {
+                            super::sync_fast::FastPool::maybe_new(fast_seeds, fast_tls)
                         },
                     };
                     Box::into_raw(Box::new(inner)) as *mut MongoClient
