@@ -88,8 +88,12 @@ pub unsafe extern "C" fn mongo_client_new(
             // before with_options consumes them: a scheme'd URI's hosts
             // and TLS live here post-delegation (the raw settings
             // carry the URI string and the explicit kwargs only). A
-            // credential (kwargs or URI-embedded) or a load-balanced
-            // client never gets a pool.
+            // credential (kwargs or URI-embedded), a load-balanced
+            // client, or a client asking for wire compression never
+            // gets a pool: the fast path's OP_MSG frames are
+            // uncompressed (no compressionWrap), so a compressors
+            // client would silently run uncompressed — it keeps the
+            // core's compressed path instead.
             let fast_seeds: Vec<String> = options
                 .hosts
                 .iter()
@@ -105,8 +109,12 @@ pub unsafe extern "C" fn mongo_client_new(
                 Some(Tls::Enabled(tls_opts)) => Some(tls_opts.clone()),
                 _ => None,
             };
-            let fast_refused =
-                options.credential.is_some() || options.load_balanced.unwrap_or(false);
+            let fast_refused = options.credential.is_some()
+                || options.load_balanced.unwrap_or(false)
+                || options
+                    .compressors
+                    .as_ref()
+                    .is_some_and(|cs| !cs.is_empty());
 
             let runtime = acquire_runtime();
 

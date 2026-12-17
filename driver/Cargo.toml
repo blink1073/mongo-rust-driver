@@ -26,7 +26,7 @@ exclude = [
 crate-type = ["lib", "cdylib"]
 
 [features]
-default = ["compat-3-0-0", "rustls-tls", "dns-resolver"]
+default = ["compat-3-0-0", "rustls-tls", "dns-resolver", "zstd-compression"]
 compat-3-0-0 = ["compat-3-3-0", "bson-2"]
 compat-3-3-0 = []
 bson-2 = ["dep:bson2", "mongocrypt?/bson-2"]
